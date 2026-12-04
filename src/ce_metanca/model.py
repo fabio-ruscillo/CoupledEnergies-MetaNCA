@@ -49,6 +49,7 @@ class CEMetaNCA(nn.Module):
             hidden_dim=config.active_mlp_hidden,
             firing_rate=config.firing_rate,
             use_dilated_laplacian=config.use_dilated_laplacian,
+            dropout=config.dropout,
         )
         self.energy_heads = HybridEnergyHeads(
             active_channels=config.active_channels,

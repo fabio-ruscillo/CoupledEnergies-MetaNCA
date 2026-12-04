@@ -77,18 +77,34 @@ def _build_wrong_rule_programs(
         # Single-rule smoke splits have no alternative rule; fall back to batch roll.
         return torch.roll(fallback_adapted, shifts=1, dims=0)
 
-    programs: list[torch.Tensor] = []
+    rule_to_idx = {rid: idx for idx, rid in enumerate(split_rules)}
+    sx_list: list[torch.Tensor] = []
+    sy_list: list[torch.Tensor] = []
     for rule_id in rule_ids:
-        other_rules = [rid for rid in split_rules if rid != rule_id]
-        pick = int(torch.randint(len(other_rules), (), generator=generator).item())
-        other_id = other_rules[pick]
+        self_idx = rule_to_idx.get(rule_id, -1)
+        if self_idx >= 0:
+            raw_pick = int(
+                torch.randint(len(split_rules) - 1, (), generator=generator).item()
+            )
+            pick = raw_pick + 1 if raw_pick >= self_idx else raw_pick
+        else:
+            pick = int(torch.randint(len(split_rules), (), generator=generator).item())
+        other_id = split_rules[pick]
         x_bank = dataset.inputs[other_id]
         y_bank = dataset.outputs[other_id]
         perm = torch.randperm(x_bank.shape[0], generator=generator)[:support_shots]
-        w_sx = x_bank[perm].unsqueeze(0).to(device)
-        w_sy = y_bank[perm].unsqueeze(0).to(device)
-        w_prog, _ = model.adapt_rule(w_sx, w_sy)
-        programs.append(w_prog)
+        sx_list.append(x_bank[perm].long())
+        sy_list.append(y_bank[perm].long())
+
+    if len({t.shape for t in sx_list}) == 1 and len({t.shape for t in sy_list}) == 1:
+        w_sx = torch.stack(sx_list, dim=0).to(device)
+        w_sy = torch.stack(sy_list, dim=0).to(device)
+        return model.adapt_rule(w_sx, w_sy)[0]
+
+    programs = [
+        model.adapt_rule(sx.unsqueeze(0).to(device), sy.unsqueeze(0).to(device))[0]
+        for sx, sy in zip(sx_list, sy_list)
+    ]
     return torch.cat(programs, dim=0)
 
 
@@ -102,11 +118,21 @@ def evaluate_split(
     device: torch.device,
     seed: int,
     max_episodes: int | None = None,
+    episodes_per_rule: int | None = None,
     include_causal_controls: bool = True,
 ) -> dict[str, float]:
     """Algorithm 2: frozen evaluation with causal controls, metrics, and timings."""
     was_training = model.training
     model.eval()
+
+    eff_ep_per_rule = episodes_per_rule
+    if (
+        eff_ep_per_rule is None
+        and max_episodes is not None
+        and len(dataset.splits[split_name]) >= max_episodes
+    ):
+        # Sample one episode per rule when rules outnumber max_episodes for coverage.
+        eff_ep_per_rule = 1
 
     eval_gen = torch.Generator(device="cpu").manual_seed(seed)
     batches = sample_episodic_batches(
@@ -117,6 +143,7 @@ def evaluate_split(
         batch_size=config.train.batch_size,
         generator=eval_gen,
         augment=False,
+        episodes_per_rule=eff_ep_per_rule,
     )
 
     conditions = (
@@ -371,6 +398,7 @@ def train_model(
         support_shots=config.train.support_shots,
         queries_per_episode=config.train.queries_per_episode,
         batch_size=config.train.batch_size,
+        episodes_per_rule=config.train.episodes_per_rule,
     )
     steps_per_epoch = max(1, batches_per_epoch // world_size)
     total_steps = max(1, steps_per_epoch * config.train.epochs)
@@ -390,6 +418,7 @@ def train_model(
     all_records: list[dict[str, float | int]] = []
     best_exact_key: tuple[float, float] = (-1.0, float("-inf"))
     best_val_loss = float("inf")
+    val_exact_ema: float | None = None
     step = 0
     run_start = time.perf_counter()
 
@@ -407,6 +436,7 @@ def train_model(
                     batch_size=config.train.batch_size,
                     generator=sample_gen,
                     augment=True,
+                    episodes_per_rule=config.train.episodes_per_rule,
                 )
                 usable = (
                     (len(batches) // world_size) * world_size
@@ -513,6 +543,12 @@ def train_model(
                         max_episodes=eval_cap,
                         include_causal_controls=True,
                     )
+                    cur_val_exact = val_metrics["adapted_exact_grid"]
+                    val_exact_ema = (
+                        cur_val_exact
+                        if val_exact_ema is None
+                        else 0.7 * val_exact_ema + 0.3 * cur_val_exact
+                    )
                     record["train_exact_grid"] = train_probe["adapted_exact_grid"]
                     record["train_changed_accuracy"] = train_probe[
                         "adapted_changed_accuracy"
@@ -520,6 +556,7 @@ def train_model(
                     record["val_loss"] = val_metrics["eval_loss"]
                     record["val_clean_pl"] = val_metrics["eval_clean_pl"]
                     record["val_bridge_pl"] = val_metrics["eval_bridge_pl"]
+                    record["val_exact_ema"] = val_exact_ema
                     record.update(val_metrics)
                     record["eval_sec"] = (
                         val_metrics["eval_sec"] + train_probe["eval_sec"]

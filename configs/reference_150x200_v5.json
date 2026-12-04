@@ -46,7 +46,7 @@
     "bridge_min_rate": 0.25,
     "bridge_max_rate": 1.0,
     "traj_weight": 0.5,
-    "traj_steps": 4,
+    "traj_steps": 2,
     "traj_beta": 2.0,
     "traj_eta": 0.5,
     "changed_pixel_weight": 1.5,

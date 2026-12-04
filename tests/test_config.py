@@ -60,6 +60,12 @@ def test_model_config_rejects_invalid_dropout():
         ModelConfig(dropout=1.0)
 
 
+def test_train_config_rejects_nonpositive_episodes_per_rule():
+    """Verify episodes_per_rule rejects zero or negative values."""
+    with pytest.raises(ValueError, match="episodes_per_rule"):
+        TrainConfig(episodes_per_rule=0)
+
+
 def test_config_json_roundtrip(tmp_path):
     """Verify saving and loading a ProjectConfig preserves every user parameter."""
     original = ProjectConfig(

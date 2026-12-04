@@ -139,6 +139,7 @@ def format_epoch_line(record: dict[str, float | int], *, total_epochs: int) -> s
     if "adapted_exact_grid" in record:
         tr_ex = 100.0 * float(record.get("train_exact_grid", 0.0))
         adapt = 100.0 * float(record["adapted_exact_grid"])
+        ema = 100.0 * float(record.get("val_exact_ema", record["adapted_exact_grid"]))
         empty = 100.0 * float(record.get("empty_exact_grid", 0.0))
         wrong = 100.0 * float(record.get("wrong_rule_exact_grid", 0.0))
         vloss = float(record.get("val_loss", record.get("eval_loss", 0.0)))
@@ -146,7 +147,7 @@ def format_epoch_line(record: dict[str, float | int], *, total_epochs: int) -> s
         moves = float(record.get("solver_mean_attempts", 0.0))
         line += (
             f"\n  -> eval: val_loss={vloss:.4f} | exact: train={tr_ex:.1f}% "
-            f"val={adapt:.1f}% (empty={empty:.1f}%, wrong={wrong:.1f}%) | "
-            f"gibbs={moves:.1f}mv [{eval_sec:.2f}s]"
+            f"val={adapt:.1f}% (ema={ema:.1f}%, empty={empty:.1f}%, "
+            f"wrong={wrong:.1f}%) | gibbs={moves:.1f}mv [{eval_sec:.2f}s]"
         )
     return line

@@ -58,6 +58,7 @@ def _run_eval(args: argparse.Namespace) -> None:
         device=device,
         seed=args.seed,
         max_episodes=args.max_eval_episodes,
+        episodes_per_rule=args.episodes_per_rule,
         include_causal_controls=True,
     )
     if args.save_json:
@@ -144,6 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--seed", type=int, default=1)
     p_eval.add_argument("--device", default="auto")
     p_eval.add_argument("--max-eval-episodes", type=int, default=None)
+    p_eval.add_argument("--episodes-per-rule", type=int, default=None)
     p_eval.add_argument("--save-json", default=None)
     p_eval.add_argument("--quiet", action="store_true")
     p_eval.set_defaults(func=_run_eval)

@@ -73,3 +73,32 @@ def test_sample_episodic_batches_keeps_support_and_query_disjoint(tmp_path):
         sx = batch.support_inputs[ep, 0]
         assert not torch.equal(sx, batch.query_inputs[ep, 0])
         assert not torch.equal(sx, batch.query_inputs[ep, 1])
+
+
+def test_episodes_per_rule_caps_sampled_episodes_and_casts_to_int64(tmp_path):
+    """Verify compact uint8 storage and episodes_per_rule cap produce int64 batches."""
+    _write_tiny_dataset(tmp_path)
+    dataset = load_rule_dataset(tmp_path, num_colors=10)
+    assert dataset.inputs["r_train"].dtype == torch.uint8
+    expected = count_epoch_batches(
+        dataset,
+        "train",
+        support_shots=1,
+        queries_per_episode=1,
+        batch_size=2,
+        episodes_per_rule=1,
+    )
+    batches = sample_episodic_batches(
+        dataset,
+        "train",
+        support_shots=1,
+        queries_per_episode=1,
+        batch_size=2,
+        generator=torch.Generator().manual_seed(3),
+        augment=False,
+        episodes_per_rule=1,
+    )
+    assert expected == 1
+    assert len(batches) == 1
+    assert batches[0].support_inputs.shape == (1, 1, 2, 2)
+    assert batches[0].support_inputs.dtype == torch.int64

@@ -61,6 +61,7 @@ To collect rich scientific telemetry without slowing down GPU training:
 |---|---:|---|
 | `support_shots` | `1` | Solved support pairs $s$ per episode |
 | `queries_per_episode` | `4` | Disjoint query pairs $m$ per episode |
+| `episodes_per_rule` | `None` | Optional cap on sampled episodes per rule per epoch (`None` uses full bank) |
 | `batch_size` | `32` | Parallel episodes per optimizer step |
 | `epochs` | `200` | Training meta-epochs |
 | `lr` / `min_lr` | `2e-3` / `1e-4` | Peak and final cosine AdamW learning rates |
@@ -70,7 +71,7 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `bridge_weight` | `0.25` | Weight $\lambda_{\text{bridge}}$ on input-target bridge PL |
 | `bridge_min_rate` / `bridge_max_rate` | `0.25` / `1.0` | Uniform sampling range for bridge corruption rate |
 | `traj_weight` | `0.4` | Weight $\lambda_{\text{traj}}$ on differentiable Hopfield trajectory loss |
-| `traj_steps` | `4` | Unrolled Hopfield relaxation steps in training trajectory loss |
+| `traj_steps` | `2` | Unrolled Hopfield relaxation steps in training trajectory loss |
 | `traj_beta` / `traj_eta` | `2.0` / `0.5` | Inverse temperature and Euler step for training trajectory rollout |
 | `changed_pixel_weight` | `1.0` | Relative loss weight on edited pixels ($Y_q \neq X_q$) |
 | `energy_reg` | `1e-4` | L2 regularization weight on energy potentials |

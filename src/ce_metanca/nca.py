@@ -122,9 +122,9 @@ class CellularUpdateBlock(nn.Module):
         nhwc = perceived.permute(0, 2, 3, 1)
         hidden = F.relu(self.fc1(nhwc))
         if film is not None:
-            # Multiplicative FiLM lets the rule select/invert directional filters.
+            # Bounded FiLM lets the rule gate filters without recurrent runaway.
             gamma, beta = film.permute(0, 2, 3, 1).chunk(2, dim=-1)
-            hidden = (1.0 + torch.tanh(gamma)) * hidden + beta
+            hidden = (1.0 + torch.tanh(gamma)) * hidden + torch.tanh(beta)
         return self.fc2(self.drop(hidden)).permute(0, 3, 1, 2)
 
 
@@ -332,7 +332,8 @@ class MetaRuleNCA(nn.Module):
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )
-        return state
+        # Smooth odd saturation preserves 0 at empty memory while preventing |S| blowup.
+        return 4.0 * torch.tanh(state / 4.0)
 
 
 class RuleCrossReader(nn.Module):
@@ -407,6 +408,7 @@ class ActiveGridNCA(nn.Module):
         hidden_dim: int = 64,
         firing_rate: float = 0.5,
         use_dilated_laplacian: bool = False,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -436,7 +438,11 @@ class ActiveGridNCA(nn.Module):
         # Bias-free FiLM projection keeps gamma = beta = 0 when rule memory is empty.
         self.film_proj = nn.Linear(active_channels, 2 * hidden_dim, bias=False)
         self.update = CellularUpdateBlock(
-            perc_channels, hidden_dim, active_channels, init_scale=0.0
+            perc_channels,
+            hidden_dim,
+            active_channels,
+            init_scale=0.0,
+            dropout=dropout,
         )
 
     def forward(
@@ -471,4 +477,6 @@ class ActiveGridNCA(nn.Module):
                 delta, self.firing_rate, training=self.training, generator=generator
             )
 
+        # Smooth odd saturation bounds bilinear energy heads against recurrent spikes.
+        state = 8.0 * torch.tanh(state / 8.0)
         return state.flatten(2).transpose(1, 2)

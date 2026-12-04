@@ -107,6 +107,7 @@ class TrainConfig:
 
     support_shots: int = 1
     queries_per_episode: int = 4
+    episodes_per_rule: int | None = None
     batch_size: int = 32
     epochs: int = 200
     lr: float = 2e-3
@@ -118,7 +119,7 @@ class TrainConfig:
     bridge_min_rate: float = 0.25
     bridge_max_rate: float = 1.0
     traj_weight: float = 0.4
-    traj_steps: int = 4
+    traj_steps: int = 2
     traj_beta: float = 2.0
     traj_eta: float = 0.5
     changed_pixel_weight: float = 1.0
@@ -164,6 +165,8 @@ class TrainConfig:
             raise ValueError("changed_pixel_weight must be positive and finite.")
         if self.max_val_episodes is not None and self.max_val_episodes < 1:
             raise ValueError("max_val_episodes must be None or at least 1.")
+        if self.episodes_per_rule is not None and self.episodes_per_rule < 1:
+            raise ValueError("episodes_per_rule must be None or at least 1.")
 
 
 @dataclass(frozen=True)

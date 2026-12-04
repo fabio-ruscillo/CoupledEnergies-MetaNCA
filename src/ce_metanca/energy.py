@@ -92,7 +92,7 @@ class HybridEnergyHeads(nn.Module):
         factors = raw[..., 2:].view(batch, rows, cols, c, 2, self.edge_rank)
         low_rank = torch.einsum(
             "bxyuk,bxyvk->bxyuv", factors[..., 0, :], factors[..., 1, :]
-        )
+        ) / (self.edge_rank**0.5)
         eye = self.color_eye.to(raw.dtype)
         # Color-equivariant Potts + input-edge preservation cut edge overfitting.
         input_pair = x_a_oh.unsqueeze(-1) * x_b_oh.unsqueeze(-2)
@@ -351,20 +351,24 @@ def funnel_pseudolikelihood_loss(
         bridge_loss = clean_loss.new_zeros(())
 
     if traj_weight > 0.0 and traj_steps > 0:
-        # Unroll continuous Hopfield dynamics from X_q to remove barriers around X_q.
+        # Differentiable RMS scale (no detach) keeps zero radial drift (Euler's law)
+        # while init_loss directly removes metastable Potts traps at X_q.
         d0 = compute_fields(potentials, flat_input)
+        init_loss = fixed_margin_cross_entropy(
+            -d0, flat_target, weights=pixel_weights
+        )
         centered = d0 - d0.mean(dim=-1, keepdim=True)
-        rms = centered.square().mean(dim=(1, 2)).sqrt().detach()
-        scale = torch.where(rms > 1e-6, rms, rms.new_ones(()))[:, None, None]
+        scale = (centered.square().mean(dim=(1, 2), keepdim=True) + 1e-4).sqrt()
         v = -d0 / scale
         for _ in range(traj_steps):
             beliefs = torch.softmax(traj_beta * v, dim=-1)
             d_cont = compute_fields(potentials, beliefs)
             v = (1.0 - traj_eta) * v - traj_eta * (d_cont / scale)
-        traj_logits = traj_beta * v
-        traj_loss = fixed_margin_cross_entropy(
+        traj_logits = (2.0 * traj_beta) * v
+        hop_loss = fixed_margin_cross_entropy(
             traj_logits, flat_target, weights=pixel_weights
         )
+        traj_loss = 0.5 * (init_loss + hop_loss)
         traj_exact = (
             (traj_logits.argmax(dim=-1) == flat_target).all(dim=-1).float().mean()
         )
