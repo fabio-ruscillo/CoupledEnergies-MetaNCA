@@ -70,3 +70,19 @@ def test_copy_well_favors_input_color_at_initialization():
     assert pot.unary.dtype == torch.float32
     diff = pot.unary[0, 1, 0] - pot.unary[0, 1, 1]
     assert diff.item() > 1.0
+
+
+def test_potts_edge_head_produces_color_equivariant_diagonal():
+    """Verify Potts scalar applies equal negative cost along the full color diagonal."""
+    heads = HybridEnergyHeads(
+        active_channels=4, num_colors=3, energy_rank=2, edge_rank=2, local_hidden=8
+    )
+    # Zero out MLP weights and set only the Potts output bias (slot 0) to 2.0.
+    with torch.no_grad():
+        for p in heads.right_edge_mlp.parameters():
+            p.zero_()
+        heads.right_edge_mlp[-1].bias[0] = 2.0
+
+    pot = heads(torch.zeros(1, 2, 4), torch.tensor([[[0, 1]]], dtype=torch.long))
+    expected = -2.0 * torch.eye(3)
+    torch.testing.assert_close(pot.edge_right[0, 0, 0], expected)

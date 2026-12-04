@@ -33,44 +33,51 @@ class EnergyPotentials:
 
 
 def _make_edge_mlp(
-    active_channels: int, local_hidden: int, num_colors: int
+    active_channels: int, local_hidden: int, out_dim: int
 ) -> nn.Sequential:
     return nn.Sequential(
         nn.Linear(2 * active_channels, local_hidden),
         nn.ReLU(),
-        nn.Linear(local_hidden, num_colors * num_colors),
+        nn.Linear(local_hidden, out_dim),
     )
 
 
 class HybridEnergyHeads(nn.Module):
-    """Map contextual Active-NCA features H to FP32+ hybrid energy coefficients."""
+    """Map Active-NCA features H to FP32+ Potts + low-rank hybrid energy heads."""
 
     def __init__(
         self,
         active_channels: int = 32,
         num_colors: int = 10,
         energy_rank: int = 8,
+        edge_rank: int = 4,
         local_hidden: int = 64,
         copy_bias_init: float = 1.0,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
         self.energy_rank = energy_rank
+        self.edge_rank = edge_rank
 
         self.unary_head = nn.Linear(active_channels, num_colors)
         self.copy_gate = nn.Linear(active_channels, 1)
         # Positive initial copy-well bias starts grids near identity before editing.
         nn.init.constant_(self.copy_gate.bias, copy_bias_init)
 
-        self.right_edge_mlp = _make_edge_mlp(active_channels, local_hidden, num_colors)
-        self.down_edge_mlp = _make_edge_mlp(active_channels, local_hidden, num_colors)
+        # Each 4-neighbor edge predicts Potts agreement, input-edge copy, and low-rank.
+        edge_out = 2 + 2 * num_colors * edge_rank
+        self.right_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
+        self.down_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
         self.global_pq = nn.Linear(active_channels, 2 * num_colors * energy_rank)
+        self.register_buffer("color_eye", torch.eye(num_colors), persistent=False)
 
     def _eval_edges(
         self,
         mlp: nn.Module,
         left_or_top: Tensor,
         right_or_bottom: Tensor,
+        x_a_oh: Tensor,
+        x_b_oh: Tensor,
         rows: int,
         cols: int,
     ) -> Tensor:
@@ -78,8 +85,18 @@ class HybridEnergyHeads(nn.Module):
         c = self.num_colors
         if rows == 0 or cols == 0:
             return left_or_top.new_zeros(batch, rows, cols, c, c)
-        pairs = torch.cat((left_or_top, right_or_bottom), dim=-1)
-        return mlp(pairs).view(batch, rows, cols, c, c)
+
+        raw = mlp(torch.cat((left_or_top, right_or_bottom), dim=-1))
+        potts_w = raw[..., 0:1].unsqueeze(-1)
+        copy_edge_w = raw[..., 1:2].unsqueeze(-1)
+        factors = raw[..., 2:].view(batch, rows, cols, c, 2, self.edge_rank)
+        low_rank = torch.einsum(
+            "bxyuk,bxyvk->bxyuv", factors[..., 0, :], factors[..., 1, :]
+        )
+        eye = self.color_eye.to(raw.dtype)
+        # Color-equivariant Potts + input-edge preservation cut edge overfitting.
+        input_pair = x_a_oh.unsqueeze(-1) * x_b_oh.unsqueeze(-2)
+        return -potts_w * eye - copy_edge_w * input_pair + low_rank
 
     def forward(self, features: Tensor, input_grids: Tensor) -> EnergyPotentials:
         """Compute FP32+ energy coefficients from H [B, N, C_act] and [B, H, W] X."""
@@ -91,9 +108,8 @@ class HybridEnergyHeads(nn.Module):
                 torch.float64 if head_dtype == torch.float64 else torch.float32
             )
             h_work = features.to(work_dtype)
-            x_oh = F.one_hot(input_grids.long().flatten(1), self.num_colors).to(
-                work_dtype
-            )
+            x_oh_grid = F.one_hot(input_grids.long(), self.num_colors).to(work_dtype)
+            x_oh = x_oh_grid.view(batch, height * width, self.num_colors)
 
             unary = self.unary_head(h_work) - self.copy_gate(h_work) * x_oh
             h_grid = h_work.view(batch, height, width, -1)
@@ -102,6 +118,8 @@ class HybridEnergyHeads(nn.Module):
                 self.right_edge_mlp,
                 h_grid[:, :, :-1],
                 h_grid[:, :, 1:],
+                x_oh_grid[:, :, :-1],
+                x_oh_grid[:, :, 1:],
                 height,
                 width - 1,
             )
@@ -109,6 +127,8 @@ class HybridEnergyHeads(nn.Module):
                 self.down_edge_mlp,
                 h_grid[:, :-1, :],
                 h_grid[:, 1:, :],
+                x_oh_grid[:, :-1, :],
+                x_oh_grid[:, 1:, :],
                 height - 1,
                 width,
             )
@@ -287,11 +307,15 @@ def funnel_pseudolikelihood_loss(
     bridge_weight: float = 0.35,
     bridge_min_rate: float = 0.25,
     bridge_max_rate: float = 1.0,
+    traj_weight: float = 0.0,
+    traj_steps: int = 4,
+    traj_beta: float = 2.0,
+    traj_eta: float = 0.5,
     changed_pixel_weight: float = 1.0,
     energy_reg: float = 1e-4,
     generator: torch.Generator | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
-    """Combine clean target PL with a discrete input-target bridge loss."""
+    """Combine clean PL, bridge PL, and differentiable Hopfield trajectory loss."""
     flat_input = input_grids.long().flatten(1)
     flat_target = target_grids.long().flatten(1)
 
@@ -326,6 +350,28 @@ def funnel_pseudolikelihood_loss(
     else:
         bridge_loss = clean_loss.new_zeros(())
 
+    if traj_weight > 0.0 and traj_steps > 0:
+        # Unroll continuous Hopfield dynamics from X_q to remove barriers around X_q.
+        d0 = compute_fields(potentials, flat_input)
+        centered = d0 - d0.mean(dim=-1, keepdim=True)
+        rms = centered.square().mean(dim=(1, 2)).sqrt().detach()
+        scale = torch.where(rms > 1e-6, rms, rms.new_ones(()))[:, None, None]
+        v = -d0 / scale
+        for _ in range(traj_steps):
+            beliefs = torch.softmax(traj_beta * v, dim=-1)
+            d_cont = compute_fields(potentials, beliefs)
+            v = (1.0 - traj_eta) * v - traj_eta * (d_cont / scale)
+        traj_logits = traj_beta * v
+        traj_loss = fixed_margin_cross_entropy(
+            traj_logits, flat_target, weights=pixel_weights
+        )
+        traj_exact = (
+            (traj_logits.argmax(dim=-1) == flat_target).all(dim=-1).float().mean()
+        )
+    else:
+        traj_loss = clean_loss.new_zeros(())
+        traj_exact = clean_loss.new_zeros(())
+
     reg = (
         potentials.unary.square().mean()
         + potentials.p.square().mean()
@@ -336,15 +382,19 @@ def funnel_pseudolikelihood_loss(
     if potentials.edge_down.numel() > 0:
         reg = reg + potentials.edge_down.square().mean()
 
+    clean_weight = 1.0 - bridge_weight - traj_weight
     total = (
-        (1.0 - bridge_weight) * clean_loss
+        clean_weight * clean_loss
         + bridge_weight * bridge_loss
+        + traj_weight * traj_loss
         + energy_reg * reg
     )
     stats = {
         "clean_pl": clean_loss.detach(),
         "bridge_pl": bridge_loss.detach(),
+        "traj_pl": traj_loss.detach(),
         "energy_reg": reg.detach(),
         "pl_exact": pl_exact.detach(),
+        "traj_exact": traj_exact.detach(),
     }
     return total, stats

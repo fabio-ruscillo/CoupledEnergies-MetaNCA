@@ -48,6 +48,18 @@ def test_train_config_rejects_nonpositive_changed_pixel_weight():
         TrainConfig(changed_pixel_weight=0.0)
 
 
+def test_train_config_rejects_bridge_plus_traj_above_one():
+    """Verify combined bridge and trajectory loss weights cannot exceed 1.0."""
+    with pytest.raises(ValueError, match="bridge_weight \\+ traj_weight"):
+        TrainConfig(bridge_weight=0.6, traj_weight=0.5)
+
+
+def test_model_config_rejects_invalid_dropout():
+    """Verify dropout probability must lie in [0, 1)."""
+    with pytest.raises(ValueError, match="dropout"):
+        ModelConfig(dropout=1.0)
+
+
 def test_config_json_roundtrip(tmp_path):
     """Verify saving and loading a ProjectConfig preserves every user parameter."""
     original = ProjectConfig(

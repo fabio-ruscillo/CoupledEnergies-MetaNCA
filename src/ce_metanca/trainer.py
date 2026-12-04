@@ -203,6 +203,10 @@ def evaluate_split(
                             bridge_weight=config.train.bridge_weight,
                             bridge_min_rate=config.train.bridge_min_rate,
                             bridge_max_rate=config.train.bridge_max_rate,
+                            traj_weight=config.train.traj_weight,
+                            traj_steps=config.train.traj_steps,
+                            traj_beta=config.train.traj_beta,
+                            traj_eta=config.train.traj_eta,
                             changed_pixel_weight=config.train.changed_pixel_weight,
                             energy_reg=config.train.energy_reg,
                             generator=loss_gen,
@@ -384,7 +388,8 @@ def train_model(
     if is_main:
         history_path.write_text("", encoding="utf-8")
     all_records: list[dict[str, float | int]] = []
-    best_val_exact = -1.0
+    best_exact_key: tuple[float, float] = (-1.0, float("-inf"))
+    best_val_loss = float("inf")
     step = 0
     run_start = time.perf_counter()
 
@@ -463,8 +468,10 @@ def train_model(
                     "train_loss": means.get("loss", 0.0),
                     "train_clean_pl": means.get("clean_pl", 0.0),
                     "train_bridge_pl": means.get("bridge_pl", 0.0),
+                    "train_traj_pl": means.get("traj_pl", 0.0),
                     "train_energy_reg": means.get("energy_reg", 0.0),
                     "train_pl_exact": means.get("pl_exact", 0.0),
+                    "train_traj_exact": means.get("traj_exact", 0.0),
                     "train_support_pl": means.get("support_pl", 0.0),
                     "train_eta_first": means.get("eta_first", 0.0),
                     "train_eta_final": means.get("eta_final", 0.0),
@@ -518,18 +525,23 @@ def train_model(
                         val_metrics["eval_sec"] + train_probe["eval_sec"]
                     )
                     record["elapsed_sec"] = time.perf_counter() - run_start
-                    if val_metrics["adapted_exact_grid"] >= best_val_exact:
-                        best_val_exact = val_metrics["adapted_exact_grid"]
-                        torch.save(
-                            {
-                                "epoch": epoch,
-                                "step": step,
-                                "model_state": _clean_state_dict(raw_model),
-                                "config": asdict(config),
-                                "val_metrics": val_metrics,
-                            },
-                            out / "best.pt",
-                        )
+                    ckpt_payload = {
+                        "epoch": epoch,
+                        "step": step,
+                        "model_state": _clean_state_dict(raw_model),
+                        "config": asdict(config),
+                        "val_metrics": val_metrics,
+                    }
+                    exact_key = (
+                        val_metrics["adapted_exact_grid"],
+                        -val_metrics["eval_loss"],
+                    )
+                    if exact_key >= best_exact_key:
+                        best_exact_key = exact_key
+                        torch.save(ckpt_payload, out / "best.pt")
+                    if val_metrics["eval_loss"] < best_val_loss:
+                        best_val_loss = val_metrics["eval_loss"]
+                        torch.save(ckpt_payload, out / "best_loss.pt")
 
                 all_records.append(record)
                 with history_path.open("a", encoding="utf-8") as handle:

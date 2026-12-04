@@ -116,6 +116,7 @@ def test_end_to_end_train_eval_and_timings_logged(tmp_path):
         dataset, cfg, out_dir, device=torch.device("cpu"), max_eval_episodes=2
     )
     assert ckpt_path.is_file()
+    assert (out_dir / "best_loss.pt").is_file()
     assert (out_dir / "config.json").is_file()
     assert (out_dir / "run_summary.json").is_file()
 

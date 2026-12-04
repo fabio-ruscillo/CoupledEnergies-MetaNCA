@@ -54,6 +54,7 @@ class CEMetaNCA(nn.Module):
             active_channels=config.active_channels,
             num_colors=config.num_colors,
             energy_rank=config.energy_rank,
+            edge_rank=config.edge_rank,
             local_hidden=config.local_edge_hidden,
             copy_bias_init=config.copy_bias_init,
         )
@@ -66,6 +67,7 @@ class CEMetaNCA(nn.Module):
             support_steps=config.support_steps,
             hidden_dim=config.active_mlp_hidden,
             firing_rate=config.firing_rate,
+            dropout=config.dropout,
         )
         self.meta_nca = MetaRuleNCA(
             rule_channels=config.rule_channels,
@@ -74,6 +76,7 @@ class CEMetaNCA(nn.Module):
             steps=config.meta_steps,
             hidden_dim=config.meta_mlp_hidden,
             firing_rate=config.firing_rate,
+            dropout=config.dropout,
         )
 
     def empty_rule_program(
@@ -268,6 +271,10 @@ class CEMetaNCA(nn.Module):
                 bridge_weight=train_cfg.bridge_weight,
                 bridge_min_rate=train_cfg.bridge_min_rate,
                 bridge_max_rate=train_cfg.bridge_max_rate,
+                traj_weight=train_cfg.traj_weight,
+                traj_steps=train_cfg.traj_steps,
+                traj_beta=train_cfg.traj_beta,
+                traj_eta=train_cfg.traj_eta,
                 changed_pixel_weight=train_cfg.changed_pixel_weight,
                 energy_reg=train_cfg.energy_reg,
                 generator=generator,
@@ -291,8 +298,10 @@ class CEMetaNCA(nn.Module):
             "loss": total_loss.detach(),
             "clean_pl": last_stats["clean_pl"],
             "bridge_pl": last_stats["bridge_pl"],
+            "traj_pl": last_stats["traj_pl"],
             "energy_reg": last_stats["energy_reg"],
             "pl_exact": last_stats["pl_exact"],
+            "traj_exact": last_stats["traj_exact"],
             "support_pl": supp_loss.detach(),
             "eta_first": trace.error_gates[0].mean(),
             "eta_final": trace.error_gates[-1].mean(),

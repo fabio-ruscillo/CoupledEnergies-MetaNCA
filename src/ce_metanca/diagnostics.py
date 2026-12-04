@@ -122,12 +122,13 @@ def format_epoch_line(record: dict[str, float | int], *, total_epochs: int) -> s
     eta_min = avg_ep * max(0, total_epochs - epoch) / 60.0
 
     pl_ex = 100.0 * float(record.get("train_pl_exact", 0.0))
+    tx_ex = 100.0 * float(record.get("train_traj_exact", 0.0))
     line = (
         f"[ep {epoch:0{width}d}/{total_epochs}] "
         f"loss={record['train_loss']:.4f} "
         f"(pl={record.get('train_clean_pl', 0.0):.3f}, "
-        f"br={record.get('train_bridge_pl', 0.0):.3f}, "
-        f"pl_ex={pl_ex:.1f}%) | "
+        f"tx={record.get('train_traj_pl', 0.0):.3f}, "
+        f"pl_ex={pl_ex:.1f}%, tx_ex={tx_ex:.1f}%) | "
         f"eta {record.get('train_eta_first', 0.0):.2f}->"
         f"{record.get('train_eta_final', 0.0):.2f} | "
         f"|S|={record.get('train_rule_rms', 0.0):.3f} | "

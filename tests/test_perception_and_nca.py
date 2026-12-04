@@ -44,6 +44,31 @@ def test_rule_cross_reader_zero_when_memory_is_empty():
     torch.testing.assert_close(out, state)
 
 
+def test_active_nca_film_preserves_zero_contribution_for_empty_memory():
+    """Verify bias-free FiLM projection leaves empty-memory dynamics untouched."""
+    active = ActiveGridNCA(
+        num_colors=3,
+        active_channels=8,
+        rule_channels=4,
+        rule_grid_size=2,
+        steps=2,
+        hidden_dim=16,
+        firing_rate=1.0,
+    ).eval()
+    # Non-zero update weights ensure FiLM would visibly alter output if non-zero.
+    with torch.no_grad():
+        active.update.fc2.weight.fill_(0.1)
+        active.film_proj.weight.fill_(2.0)
+
+    inp = torch.zeros(1, 3, 3, dtype=torch.long)
+    empty_rule = torch.zeros(1, 4, 2, 2)
+    out_with_film = active(inp, empty_rule)
+    with torch.no_grad():
+        active.film_proj.weight.zero_()
+    out_zero_film = active(inp, empty_rule)
+    torch.testing.assert_close(out_with_film, out_zero_film)
+
+
 def test_support_encoder_produces_zero_stimulus_when_residuals_vanish():
     """Verify error gating shuts off memory writes when support residuals are zero."""
     encoder = SupportResidualEncoder(

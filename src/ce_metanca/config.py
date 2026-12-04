@@ -22,9 +22,11 @@ class ModelConfig:
     active_mlp_hidden: int = 64
     use_dilated_laplacian: bool = False
     energy_rank: int = 8
+    edge_rank: int = 4
     local_edge_hidden: int = 64
     copy_bias_init: float = 1.0
     firing_rate: float = 0.5
+    dropout: float = 0.0
     adaptation_rounds: int = 3
     jitter_max_rounds: int = 4
 
@@ -40,6 +42,7 @@ class ModelConfig:
             "active_steps",
             "active_mlp_hidden",
             "energy_rank",
+            "edge_rank",
             "local_edge_hidden",
             "adaptation_rounds",
         )
@@ -56,6 +59,8 @@ class ModelConfig:
             raise ValueError("jitter_max_rounds must be >= adaptation_rounds.")
         if not (0.0 < self.firing_rate <= 1.0):
             raise ValueError("firing_rate must lie in (0, 1].")
+        if not (0.0 <= self.dropout < 1.0):
+            raise ValueError("dropout must lie in [0, 1).")
         if not isfinite(self.copy_bias_init):
             raise ValueError("copy_bias_init must be finite.")
 
@@ -109,9 +114,13 @@ class TrainConfig:
     warmup_steps: int = 500
     weight_decay: float = 5e-4
     grad_clip: float = 1.0
-    bridge_weight: float = 0.35
+    bridge_weight: float = 0.25
     bridge_min_rate: float = 0.25
     bridge_max_rate: float = 1.0
+    traj_weight: float = 0.4
+    traj_steps: int = 4
+    traj_beta: float = 2.0
+    traj_eta: float = 0.5
     changed_pixel_weight: float = 1.0
     energy_reg: float = 1e-4
     support_loss_weight: float = 0.0
@@ -134,6 +143,16 @@ class TrainConfig:
             raise ValueError("weight_decay must be >= 0 and grad_clip > 0.")
         if not (0.0 <= self.bridge_weight <= 1.0):
             raise ValueError("bridge_weight must lie in [0, 1].")
+        if not (0.0 <= self.traj_weight <= 1.0):
+            raise ValueError("traj_weight must lie in [0, 1].")
+        if self.bridge_weight + self.traj_weight > 1.0:
+            raise ValueError("bridge_weight + traj_weight must not exceed 1.0.")
+        if self.traj_steps < 0:
+            raise ValueError("traj_steps must be nonnegative.")
+        if not isfinite(self.traj_beta) or self.traj_beta <= 0.0:
+            raise ValueError("traj_beta must be positive and finite.")
+        if not (0.0 < self.traj_eta <= 1.0):
+            raise ValueError("traj_eta must lie in (0, 1].")
         if not (0.0 <= self.bridge_min_rate <= self.bridge_max_rate <= 1.0):
             raise ValueError("Require 0 <= bridge_min_rate <= bridge_max_rate <= 1.")
         if self.energy_reg < 0.0 or self.support_loss_weight < 0.0:

@@ -94,7 +94,7 @@ class CellPerception(nn.Module):
 
 
 class CellularUpdateBlock(nn.Module):
-    """Pointwise two-layer residual MLP shared across all cells via fast GEMMs."""
+    """Pointwise two-layer residual MLP with optional FiLM rule modulation."""
 
     def __init__(
         self,
@@ -103,9 +103,11 @@ class CellularUpdateBlock(nn.Module):
         out_channels: int,
         *,
         init_scale: float = 0.0,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.fc1 = nn.Linear(perc_channels, hidden_channels)
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
         self.fc2 = nn.Linear(hidden_channels, out_channels, bias=False)
         if init_scale == 0.0:
             # Zero output weights preserve identity transitions at initialization.
@@ -113,10 +115,17 @@ class CellularUpdateBlock(nn.Module):
         else:
             nn.init.normal_(self.fc2.weight, mean=0.0, std=init_scale)
 
-    def forward(self, perceived: Tensor) -> Tensor:
-        """Map perceived features [B, P, H, W] to residual state deltas [B, C, H, W]."""
+    def forward(
+        self, perceived: Tensor, *, film: Tensor | None = None
+    ) -> Tensor:
+        """Map perceived features [B, P, H, W] to residual deltas [B, C, H, W]."""
         nhwc = perceived.permute(0, 2, 3, 1)
-        return self.fc2(F.relu(self.fc1(nhwc))).permute(0, 3, 1, 2)
+        hidden = F.relu(self.fc1(nhwc))
+        if film is not None:
+            # Multiplicative FiLM lets the rule select/invert directional filters.
+            gamma, beta = film.permute(0, 2, 3, 1).chunk(2, dim=-1)
+            hidden = (1.0 + torch.tanh(gamma)) * hidden + beta
+        return self.fc2(self.drop(hidden)).permute(0, 3, 1, 2)
 
 
 def apply_stochastic_mask(
@@ -155,6 +164,7 @@ class SupportResidualEncoder(nn.Module):
         support_steps: int = 6,
         hidden_dim: int = 64,
         firing_rate: float = 0.5,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -165,20 +175,25 @@ class SupportResidualEncoder(nn.Module):
 
         in_channels = 5 * num_colors + 3
         self.stem = nn.Conv2d(in_channels, d_model, kernel_size=3, padding=1)
-        # Local 3x3 NCA steps let support cells correlate distant edits locally in time.
+        # Local 3x3 NCA steps with clamped sensory anchor correlate distant edits.
         self.perception = CellPerception(
             d_model, circular=False, include_dilated_laplacian=False
         )
+        perc_channels = self.perception.num_filters * d_model + in_channels
         self.update = CellularUpdateBlock(
-            self.perception.num_filters * d_model,
+            perc_channels,
             hidden_dim,
             d_model,
             init_scale=0.0,
+            dropout=dropout,
         )
         self.pos_proj = nn.Linear(3, d_model)
         self.cell_query = nn.Linear(rule_channels + meta_channels + 2, rule_channels)
         self.key_proj = nn.Linear(d_model, rule_channels)
         self.val_proj = nn.Linear(d_model, rule_channels)
+        # Normalize attention keys and queries to prevent softmax logit saturation.
+        self.q_norm = nn.LayerNorm(rule_channels)
+        self.k_norm = nn.LayerNorm(rule_channels)
         self.register_buffer(
             "rule_coords", rule_coordinates(rule_grid_size), persistent=False
         )
@@ -211,7 +226,9 @@ class SupportResidualEncoder(nn.Module):
         packed = packed.reshape(batch * shots, height, width, -1).permute(0, 3, 1, 2)
         state = F.relu(self.stem(packed))
         for _ in range(self.support_steps):
-            delta = self.update(self.perception(state))
+            # Keep support grids and residuals clamped at every local cellular step.
+            perceived = torch.cat((self.perception(state), packed), dim=1)
+            delta = self.update(perceived)
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )
@@ -220,13 +237,15 @@ class SupportResidualEncoder(nn.Module):
         coord_tokens = coords.flatten(1).transpose(0, 1).unsqueeze(0)
         tokens = tokens + self.pos_proj(coord_tokens)
 
-        keys = self.key_proj(tokens)
+        keys = self.k_norm(self.key_proj(tokens))
         values = self.val_proj(tokens)
 
         # Repeat current rule state across support shots for order-invariant readout.
         r_tokens = rule_state.flatten(2).transpose(1, 2)
         r_coords = self.rule_coords.to(dtype).unsqueeze(0).expand(batch, -1, -1)
-        queries = self.cell_query(torch.cat((r_tokens, r_coords), dim=-1))
+        queries = self.q_norm(
+            self.cell_query(torch.cat((r_tokens, r_coords), dim=-1))
+        )
         queries = (
             queries.unsqueeze(1)
             .expand(-1, shots, -1, -1)
@@ -262,6 +281,7 @@ class MetaRuleNCA(nn.Module):
         steps: int = 6,
         hidden_dim: int = 128,
         firing_rate: float = 0.5,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.rule_channels = rule_channels
@@ -282,6 +302,7 @@ class MetaRuleNCA(nn.Module):
             hidden_dim,
             self.total_channels,
             init_scale=1e-2,
+            dropout=dropout,
         )
 
     def initial_state(
@@ -412,6 +433,8 @@ class ActiveGridNCA(nn.Module):
         perc_channels = (
             self.perception.num_filters * active_channels + sensory_channels
         )
+        # Bias-free FiLM projection keeps gamma = beta = 0 when rule memory is empty.
+        self.film_proj = nn.Linear(active_channels, 2 * hidden_dim, bias=False)
         self.update = CellularUpdateBlock(
             perc_channels, hidden_dim, active_channels, init_scale=0.0
         )
@@ -439,10 +462,11 @@ class ActiveGridNCA(nn.Module):
         keys, values = self.cross_read.project_rule(rule_program)
 
         for _ in range(self.steps):
-            # Include rule message in delta so step-0 gradients reach the rule writer.
+            # Include rule message in delta and FiLM so rules route directional filters.
             msg = self.cross_read.read_message(state, keys, values)
+            film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
             perceived = torch.cat((self.perception(state + msg), sensory), dim=1)
-            delta = msg + self.update(perceived)
+            delta = msg + self.update(perceived, film=film)
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )

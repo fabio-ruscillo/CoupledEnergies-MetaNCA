@@ -68,3 +68,31 @@ def test_changed_pixel_weight_increases_loss_contribution_of_edited_cells():
         pot, inp, targ, bridge_weight=0.0, changed_pixel_weight=3.0, energy_reg=0.0
     )
     assert weighted_loss.item() > uniform_loss.item()
+
+
+def test_hopfield_trajectory_loss_backpropagates_to_energy_potentials():
+    """Verify unrolled continuous Hopfield steps send gradients to U, L, P, Q."""
+    gen = torch.Generator().manual_seed(7)
+    unary = torch.randn(2, 4, 3, generator=gen, requires_grad=True)
+    edge_r = torch.randn(2, 2, 1, 3, 3, generator=gen, requires_grad=True)
+    edge_d = torch.randn(2, 1, 2, 3, 3, generator=gen, requires_grad=True)
+    p = torch.randn(2, 4, 3, 2, generator=gen, requires_grad=True)
+    q = torch.randn(2, 4, 3, 2, generator=gen, requires_grad=True)
+    pot = EnergyPotentials(unary, edge_r, edge_d, p, q, height=2, width=2)
+
+    inp = torch.zeros(2, 2, 2, dtype=torch.long)
+    targ = torch.ones(2, 2, 2, dtype=torch.long)
+    loss, stats = funnel_pseudolikelihood_loss(
+        pot,
+        inp,
+        targ,
+        bridge_weight=0.0,
+        traj_weight=0.5,
+        traj_steps=4,
+        energy_reg=0.0,
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert stats["traj_pl"].item() > 0.0
+    assert edge_r.grad.abs().sum().item() > 0.0
+    assert p.grad.abs().sum().item() > 0.0
