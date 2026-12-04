@@ -261,6 +261,16 @@ def train_model(
     torch.manual_seed(config.train.seed)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+
+    if verbose:
+        dev_label = (
+            f"{device} ({torch.cuda.get_device_name(device)})"
+            if device.type == "cuda"
+            else str(device)
+        )
+        print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
 
     model = CEMetaNCA(config.model).to(device)
     optimizer = torch.optim.AdamW(
@@ -280,6 +290,15 @@ def train_model(
         batch_size=config.train.batch_size,
     )
     total_steps = max(1, batches_per_epoch * config.train.epochs)
+
+    use_amp = config.train.use_amp and device.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16
+        if use_amp and torch.cuda.is_bf16_supported()
+        else torch.float16
+    )
+    use_scaler = use_amp and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     history_path = out / "history.jsonl"
     history_path.write_text("", encoding="utf-8")
@@ -313,19 +332,29 @@ def train_model(
                 _set_lr(optimizer, lr)
                 optimizer.zero_grad(set_to_none=True)
 
-                loss, stats = model.episode_loss(
-                    batch.support_inputs.to(device),
-                    batch.support_targets.to(device),
-                    batch.query_inputs.to(device),
-                    batch.query_targets.to(device),
-                    train_cfg=config.train,
-                    generator=nca_gen,
-                )
-                loss.backward()
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), config.train.grad_clip
-                )
-                optimizer.step()
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    loss, stats = model.episode_loss(
+                        batch.support_inputs.to(device, non_blocking=True),
+                        batch.support_targets.to(device, non_blocking=True),
+                        batch.query_inputs.to(device, non_blocking=True),
+                        batch.query_targets.to(device, non_blocking=True),
+                        train_cfg=config.train,
+                        generator=nca_gen,
+                    )
+                if use_scaler:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), config.train.grad_clip
+                    )
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), config.train.grad_clip
+                    )
+                    optimizer.step()
 
                 stats["grad_norm"] = torch.as_tensor(
                     grad_norm, device=device, dtype=torch.float32
@@ -356,6 +385,11 @@ def train_model(
         }
 
         if epoch % config.train.eval_every == 0 or epoch == config.train.epochs:
+            eval_cap = (
+                max_eval_episodes
+                if max_eval_episodes is not None
+                else config.train.max_val_episodes
+            )
             val_metrics = evaluate_split(
                 model,
                 dataset,
@@ -363,7 +397,7 @@ def train_model(
                 config,
                 device=device,
                 seed=config.train.seed + 5000,
-                max_episodes=max_eval_episodes,
+                max_episodes=eval_cap,
                 include_causal_controls=True,
             )
             record.update(val_metrics)

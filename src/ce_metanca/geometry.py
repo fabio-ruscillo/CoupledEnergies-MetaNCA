@@ -56,9 +56,21 @@ class GridTransform:
 
     def apply(self, grids: Tensor) -> Tensor:
         """Apply the same spatial and palette transform across an episode."""
-        rotated = torch.rot90(grids, self.quarter_turns, dims=(-2, -1))
+        rotated = (
+            torch.rot90(grids, self.quarter_turns, dims=(-2, -1))
+            if self.quarter_turns
+            else grids
+        )
         lookup = torch.tensor(self.palette, device=grids.device, dtype=torch.long)
         return lookup[rotated.long()]
+
+    def apply_pair(self, inputs: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:
+        """Transform both grids in one lookup allocation to cut CPU data overhead."""
+        if self.quarter_turns:
+            inputs = torch.rot90(inputs, self.quarter_turns, dims=(-2, -1))
+            targets = torch.rot90(targets, self.quarter_turns, dims=(-2, -1))
+        lookup = torch.tensor(self.palette, device=inputs.device, dtype=torch.long)
+        return lookup[inputs.long()], lookup[targets.long()]
 
 
 def sample_episode_transform(

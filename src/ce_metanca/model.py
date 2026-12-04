@@ -208,12 +208,30 @@ class CEMetaNCA(nn.Module):
         loss_dtype = (
             torch.float64 if final_rule.dtype == torch.float64 else torch.float32
         )
+        # Fuse round-1 and final-round query encoding into one GPU batch launch.
+        num_sup = len(supervise_indices)
+        rep_rules = torch.cat(
+            [_repeat_rule(trace.programs[i], num_queries) for i in supervise_indices],
+            dim=0,
+        )
+        fused_qx = flat_qx.repeat(num_sup, 1, 1)
+        fused_pot = self.encode_query_energy(fused_qx, rep_rules, generator=generator)
+
+        chunk = batch * num_queries
         total_loss = flat_qx.new_zeros((), dtype=loss_dtype)
         last_stats: dict[str, Tensor] = {}
 
-        for idx, weight in zip(supervise_indices, weights):
-            rep_rule = _repeat_rule(trace.programs[idx], num_queries)
-            q_pot = self.encode_query_energy(flat_qx, rep_rule, generator=generator)
+        for s_idx, weight in enumerate(weights):
+            sl = slice(s_idx * chunk, (s_idx + 1) * chunk)
+            q_pot = EnergyPotentials(
+                unary=fused_pot.unary[sl],
+                edge_right=fused_pot.edge_right[sl],
+                edge_down=fused_pot.edge_down[sl],
+                p=fused_pot.p[sl],
+                q=fused_pot.q[sl],
+                height=fused_pot.height,
+                width=fused_pot.width,
+            )
             q_loss, last_stats = funnel_pseudolikelihood_loss(
                 q_pot,
                 flat_qx,

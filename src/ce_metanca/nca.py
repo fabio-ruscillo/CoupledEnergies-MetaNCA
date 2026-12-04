@@ -53,9 +53,16 @@ class CellPerception(nn.Module):
 
     def forward(self, state: Tensor) -> Tensor:
         """Return [B, num_filters * C, H, W] perceived neighborhood features."""
-        pad_mode = "circular" if self.circular else "constant"
-        padded = F.pad(state, (1, 1, 1, 1), mode=pad_mode)
-        local = F.conv2d(padded, self.weight.to(state.dtype), groups=self.in_channels)
+        weight = self.weight.to(state.dtype)
+        if self.circular:
+            local = F.conv2d(
+                F.pad(state, (1, 1, 1, 1), mode="circular"),
+                weight,
+                groups=self.in_channels,
+            )
+        else:
+            # Native zero padding avoids allocating an extra padded tensor per step.
+            local = F.conv2d(state, weight, padding=1, groups=self.in_channels)
         # Reorder [B, C, 4, H, W] -> [B, 4*C, H, W] so per-channel filters stay grouped.
         grouped = local.view(
             state.shape[0], self.in_channels, 4, state.shape[2], state.shape[3]
@@ -64,13 +71,18 @@ class CellPerception(nn.Module):
             return grouped
 
         # Dilated Laplacian (d=2) halves signal traversal time across ARC grids.
-        padded_d2 = F.pad(state, (2, 2, 2, 2), mode=pad_mode)
-        lap_d2 = F.conv2d(
-            padded_d2,
-            self.dilated_lap_weight.to(state.dtype),
-            groups=self.in_channels,
-            dilation=2,
-        )
+        lap_w = self.dilated_lap_weight.to(state.dtype)
+        if self.circular:
+            lap_d2 = F.conv2d(
+                F.pad(state, (2, 2, 2, 2), mode="circular"),
+                lap_w,
+                groups=self.in_channels,
+                dilation=2,
+            )
+        else:
+            lap_d2 = F.conv2d(
+                state, lap_w, padding=2, groups=self.in_channels, dilation=2
+            )
         return torch.cat((grouped, lap_d2), dim=1)
 
 
