@@ -13,6 +13,7 @@ from ce_metanca.solver import (
     focused_gibbs,
     greedy_sweep,
     hopfield_relaxation,
+    solve_batch,
     solve_query,
 )
 
@@ -120,3 +121,23 @@ def test_solve_query_never_returns_higher_energy_than_input():
     res = solve_query(pot, grid, cfg, seed=10)
     e_start = compute_energy(pot, grid.reshape(1, -1))[0]
     assert res.energy.item() <= e_start.item() + 1e-12
+
+
+def test_solve_batch_lowers_energy_for_multiple_queries_simultaneously():
+    """Verify batched solver never worsens energy across a batch of distinct queries."""
+    gen = torch.Generator().manual_seed(21)
+    pot = EnergyPotentials(
+        unary=torch.randn(3, 6, 4, dtype=torch.float64, generator=gen),
+        edge_right=torch.randn(3, 2, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_down=torch.randn(3, 1, 3, 4, 4, dtype=torch.float64, generator=gen),
+        p=torch.randn(3, 6, 4, 2, dtype=torch.float64, generator=gen),
+        q=torch.randn(3, 6, 4, 2, dtype=torch.float64, generator=gen),
+        height=2,
+        width=3,
+    )
+    grids = torch.randint(4, (3, 2, 3), generator=gen)
+    cfg = SolverConfig(relax_steps=4, gibbs_chains=2, gibbs_moves=16, gibbs_block=4)
+    res = solve_batch(pot, grids, cfg, seed=5)
+    e_start = compute_energy(pot, grids.reshape(3, -1))
+    assert res.grid.shape == (3, 2, 3)
+    assert (res.energy <= e_start + 1e-12).all()

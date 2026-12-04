@@ -354,3 +354,222 @@ def solve_query(
         attempts=gibbs_res.attempts,
         stopped=gibbs_res.stopped,
     )
+
+
+def _repeat_potentials(potentials: EnergyPotentials, repeats: int) -> EnergyPotentials:
+    """Repeat each query's potentials `repeats` times along batch dim -> [B*repeats]."""
+    return EnergyPotentials(
+        unary=potentials.unary.repeat_interleave(repeats, dim=0),
+        edge_right=potentials.edge_right.repeat_interleave(repeats, dim=0),
+        edge_down=potentials.edge_down.repeat_interleave(repeats, dim=0),
+        p=potentials.p.repeat_interleave(repeats, dim=0),
+        q=potentials.q.repeat_interleave(repeats, dim=0),
+        height=potentials.height,
+        width=potentials.width,
+    )
+
+
+def _apply_batch_site_delta(
+    potentials: EnergyPotentials,
+    costs: Tensor,
+    sites: Tensor,
+    old_colors: Tensor,
+    new_colors: Tensor,
+    height: int,
+    width: int,
+) -> None:
+    """Update cached fields in-place when each row owns distinct query potentials."""
+    total = costs.shape[0]
+    m_idx = torch.arange(total, device=costs.device)
+
+    dp = potentials.p[m_idx, sites, new_colors] - potentials.p[m_idx, sites, old_colors]
+    dq = potentials.q[m_idx, sites, new_colors] - potentials.q[m_idx, sites, old_colors]
+    delta = 0.5 * (
+        torch.einsum("mncr,mr->mnc", potentials.p, dq)
+        + torch.einsum("mncr,mr->mnc", potentials.q, dp)
+    )
+    delta[m_idx, sites] = 0.0
+    costs.add_(delta)
+
+    moved = new_colors != old_colors
+    rows = sites // width
+    cols = sites % width
+
+    if width > 1:
+        has_r = moved & (cols + 1 < width)
+        m, r, c = m_idx[has_r], rows[has_r], cols[has_r]
+        costs[m, r * width + c + 1] += (
+            potentials.edge_right[m, r, c, new_colors[m], :]
+            - potentials.edge_right[m, r, c, old_colors[m], :]
+        )
+        has_l = moved & (cols > 0)
+        m, r, c = m_idx[has_l], rows[has_l], cols[has_l]
+        costs[m, r * width + c - 1] += (
+            potentials.edge_right[m, r, c - 1, :, new_colors[m]]
+            - potentials.edge_right[m, r, c - 1, :, old_colors[m]]
+        )
+
+    if height > 1:
+        has_d = moved & (rows + 1 < height)
+        m, r, c = m_idx[has_d], rows[has_d], cols[has_d]
+        costs[m, (r + 1) * width + c] += (
+            potentials.edge_down[m, r, c, new_colors[m], :]
+            - potentials.edge_down[m, r, c, old_colors[m], :]
+        )
+        has_u = moved & (rows > 0)
+        m, r, c = m_idx[has_u], rows[has_u], cols[has_u]
+        costs[m, (r - 1) * width + c] += (
+            potentials.edge_down[m, r - 1, c, :, new_colors[m]]
+            - potentials.edge_down[m, r - 1, c, :, old_colors[m]]
+        )
+
+
+@torch.no_grad()
+def solve_batch(
+    potentials: EnergyPotentials,
+    input_grids: Tensor,
+    solver_cfg: SolverConfig,
+    *,
+    seed: int = 1,
+) -> SearchResult:
+    """Solve a batch of [B, H, W] queries in parallel on GPU/CPU."""
+    batch, height, width = input_grids.shape
+    num_sites = height * width
+    num_colors = potentials.unary.shape[-1]
+    device = input_grids.device
+    flat_in = input_grids.long().reshape(batch, num_sites)
+
+    # Phase A: batched Hopfield-NCA continuous relaxation.
+    d0 = compute_fields(potentials, flat_in)
+    centered = d0 - d0.mean(dim=-1, keepdim=True)
+    rms = centered.square().mean(dim=(1, 2)).sqrt()
+    scale = torch.where(rms > 0.0, rms, rms.new_ones(()))
+
+    if solver_cfg.relax_steps > 0:
+        v = -d0 / scale[:, None, None]
+        for _ in range(solver_cfg.relax_steps):
+            beliefs = torch.softmax(solver_cfg.relax_beta * v, dim=-1)
+            d_cont = compute_fields(potentials, beliefs)
+            v = (1.0 - solver_cfg.relax_eta) * v - solver_cfg.relax_eta * (
+                d_cont / scale[:, None, None]
+            )
+        relaxed = torch.softmax(solver_cfg.relax_beta * v, dim=-1).argmax(dim=-1)
+    else:
+        relaxed = flat_in.clone()
+
+    # Phase B: batched Focused Gibbs across [B * chains] trajectories.
+    chains = solver_cfg.gibbs_chains
+    unary_min = potentials.unary.argmin(dim=-1)
+    cand_list = (flat_in, relaxed, relaxed, unary_min)
+    starts = torch.stack(
+        [cand_list[i % len(cand_list)] for i in range(chains)], dim=1
+    ).reshape(batch * chains, num_sites)
+
+    pot_m = _repeat_potentials(potentials, chains)
+    scale_m = scale.repeat_interleave(chains)
+    temp_m = (scale_m * solver_cfg.temperature)[:, None]
+    total_m = batch * chains
+    m_idx = torch.arange(total_m, device=device)
+    gen = torch.Generator(device=device).manual_seed(seed)
+
+    grids = starts.clone()
+    best = grids.clone()
+    best_energy = compute_energy(pot_m, grids)
+    attempts = grids.new_zeros(total_m)
+    stopped = torch.zeros(total_m, dtype=torch.bool, device=device)
+
+    moves = solver_cfg.gibbs_moves
+    block = solver_cfg.gibbs_block
+    margin = solver_cfg.margin_threshold
+
+    for offset in range(0, moves + 1, block):
+        costs = compute_fields(pot_m, grids)
+        energy = compute_energy(pot_m, grids)
+        if margin is not None and offset >= solver_cfg.min_attempts:
+            stopped |= (_margins(costs, grids) >= (scale_m * margin)[:, None]).all(
+                dim=1
+            )
+            if bool(stopped.all()):
+                break
+        count = min(block, moves - offset)
+        if count == 0:
+            break
+
+        draws = torch.rand(
+            count, total_m, 2, device=device, dtype=torch.float64, generator=gen
+        )
+        active = ~stopped
+        for uniforms in draws.unbind(dim=0):
+            focus = _margins(costs, grids) < 0.0
+            eligible = focus | ~focus.any(dim=1, keepdim=True)
+            choice = (uniforms[:, 0] * eligible.sum(dim=1)).long()
+            site = (eligible.cumsum(dim=1) <= choice[:, None]).sum(dim=1)
+
+            old = grids[m_idx, site]
+            local = costs[m_idx, site]
+            probs = (-(local - local.amin(dim=1, keepdim=True)) / temp_m).softmax(
+                dim=1
+            )
+            color = (probs.cumsum(dim=1) <= uniforms[:, 1:2]).sum(dim=1).clamp_max(
+                num_colors - 1
+            )
+            color = torch.where(active, color, old)
+
+            energy = energy + (local[m_idx, color] - local[m_idx, old])
+            _apply_batch_site_delta(
+                pot_m, costs, site, old, color, height, width
+            )
+            grids[m_idx, site] = color
+
+            better = energy < best_energy
+            best = torch.where(better[:, None], grids, best)
+            best_energy = torch.where(better, energy, best_energy)
+
+        attempts += active.long() * count
+        best_energy = compute_energy(pot_m, best)
+
+    # Pick lowest-energy finalist per query across input, relaxed, best, and final.
+    finalists = torch.cat(
+        (
+            flat_in[:, None, :],
+            relaxed[:, None, :],
+            best.view(batch, chains, num_sites),
+            grids.view(batch, chains, num_sites),
+        ),
+        dim=1,
+    )
+    num_fin = finalists.shape[1]
+    pot_fin = _repeat_potentials(potentials, num_fin)
+    fin_energies = compute_energy(
+        pot_fin, finalists.reshape(batch * num_fin, num_sites)
+    ).view(batch, num_fin)
+    win_idx = fin_energies.argmin(dim=1)
+    b_idx = torch.arange(batch, device=device)
+    best_grids = finalists[b_idx, win_idx].clone()
+
+    # Batched greedy polish across all B queries simultaneously.
+    for _ in range(solver_cfg.greedy_sweeps):
+        previous = best_grids.clone()
+        costs = compute_fields(potentials, best_grids)
+        site_k = torch.empty(batch, dtype=torch.long, device=device)
+        for k in range(num_sites):
+            old = best_grids[:, k]
+            local = costs[:, k]
+            minimum, best_c = local.min(dim=1)
+            new_c = torch.where(minimum < local[b_idx, old], best_c, old)
+            if bool((new_c != old).any()):
+                site_k.fill_(k)
+                _apply_batch_site_delta(
+                    potentials, costs, site_k, old, new_c, height, width
+                )
+                best_grids[:, k] = new_c
+        if bool((best_grids == previous).all()):
+            break
+
+    final_energies = compute_energy(potentials, best_grids)
+    return SearchResult(
+        grid=best_grids.view(batch, height, width),
+        energy=final_energies,
+        attempts=attempts.view(batch, chains),
+        stopped=stopped.view(batch, chains),
+    )

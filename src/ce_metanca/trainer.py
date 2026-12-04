@@ -22,7 +22,7 @@ from .diagnostics import (
     timed_section,
 )
 from .model import CEMetaNCA
-from .solver import solve_query
+from .solver import solve_batch
 
 
 def compute_learning_rate(
@@ -132,86 +132,85 @@ def evaluate_split(
 
     with timed_section(device) as total_eval_time:
         for batch in batches:
-            sx = batch.support_inputs.to(device)
-            sy = batch.support_targets.to(device)
-            qx = batch.query_inputs.to(device)
-            qy = batch.query_targets.to(device)
+            batch_size = batch.support_inputs.shape[0]
+            if max_episodes is not None:
+                remaining = max_episodes - seen_episodes
+                if remaining <= 0:
+                    break
+                take = min(batch_size, remaining)
+            else:
+                take = batch_size
+
+            sx = batch.support_inputs[:take].to(device)
+            sy = batch.support_targets[:take].to(device)
+            qx = batch.query_inputs[:take].to(device)
+            qy = batch.query_targets[:take].to(device)
+            rule_ids = batch.rule_ids[:take]
 
             with timed_section(device) as adapt_timer:
                 adapted_rule, _ = model.adapt_rule(sx, sy)
             adapt_seconds += adapt_timer.seconds
-            adapted_episodes_timed += sx.shape[0]
+            adapted_episodes_timed += take
 
             rule_map: dict[str, torch.Tensor] = {"adapted": adapted_rule}
             if include_causal_controls:
                 rule_map["empty"] = model.empty_rule_program(
-                    sx.shape[0], device=device, dtype=adapted_rule.dtype
+                    take, device=device, dtype=adapted_rule.dtype
                 )
                 rule_map["wrong_rule"] = _build_wrong_rule_programs(
                     model,
                     dataset,
                     split_name,
-                    batch.rule_ids,
+                    rule_ids,
                     support_shots=config.train.support_shots,
                     device=device,
                     generator=eval_gen,
                     fallback_adapted=adapted_rule,
                 )
 
-            batch_size, num_queries, _, _ = qx.shape
-            for b_idx in range(batch_size):
-                if max_episodes is not None and seen_episodes >= max_episodes:
-                    break
-                rule_id = batch.rule_ids[b_idx]
-                for cond in conditions:
-                    cond_rule = rule_map[cond][b_idx : b_idx + 1].expand(
-                        num_queries, -1, -1, -1
-                    )
-                    if cond == "adapted":
-                        with timed_section(device) as solve_timer:
-                            potentials = model.encode_query_energy(qx[b_idx], cond_rule)
-                            results = [
-                                solve_query(
-                                    potentials.slice_item(q_idx),
-                                    qx[b_idx, q_idx],
-                                    config.solver,
-                                    seed=seed + seen_episodes * 17 + q_idx,
-                                )
-                                for q_idx in range(num_queries)
-                            ]
-                        solve_seconds += solve_timer.seconds
-                        adapted_queries_timed += num_queries
-                        for res in results:
-                            solver_attempts.append(
-                                float(res.attempts.float().mean().item())
-                            )
-                            solver_stops.append(
-                                float(res.stopped.float().mean().item())
-                            )
-                    else:
-                        potentials = model.encode_query_energy(qx[b_idx], cond_rule)
-                        results = [
-                            solve_query(
-                                potentials.slice_item(q_idx),
-                                qx[b_idx, q_idx],
-                                config.solver,
-                                seed=seed + seen_episodes * 17 + q_idx,
-                            )
-                            for q_idx in range(num_queries)
-                        ]
+            _, num_queries, height, width = qx.shape
+            flat_qx = qx.reshape(take * num_queries, height, width)
 
-                    pred_stack = torch.stack([res.grid for res in results], dim=0)
-                    gm = compute_grid_metrics(pred_stack, qy[b_idx], qx[b_idx])
+            for cond in conditions:
+                rep_rule = (
+                    rule_map[cond]
+                    .unsqueeze(1)
+                    .expand(-1, num_queries, -1, -1, -1)
+                    .reshape(take * num_queries, *rule_map[cond].shape[1:])
+                )
+                if cond == "adapted":
+                    with timed_section(device) as solve_timer:
+                        potentials = model.encode_query_energy(flat_qx, rep_rule)
+                        res = solve_batch(
+                            potentials,
+                            flat_qx,
+                            config.solver,
+                            seed=seed + seen_episodes * 17,
+                        )
+                    solve_seconds += solve_timer.seconds
+                    adapted_queries_timed += take * num_queries
+                    solver_attempts.append(float(res.attempts.float().mean().item()))
+                    solver_stops.append(float(res.stopped.float().mean().item()))
+                else:
+                    potentials = model.encode_query_energy(flat_qx, rep_rule)
+                    res = solve_batch(
+                        potentials,
+                        flat_qx,
+                        config.solver,
+                        seed=seed + seen_episodes * 17,
+                    )
+
+                preds = res.grid.view(take, num_queries, height, width)
+                for b_idx, rule_id in enumerate(rule_ids):
+                    gm = compute_grid_metrics(preds[b_idx], qy[b_idx], qx[b_idx])
                     per_rule[cond].setdefault(rule_id, []).append(gm.exact_grid)
                     if cond == "adapted":
                         for key in detail_keys:
                             val = getattr(gm, key)
                             if val is not None:
                                 adapted_details[key].setdefault(rule_id, []).append(val)
-                seen_episodes += 1
 
-            if max_episodes is not None and seen_episodes >= max_episodes:
-                break
+            seen_episodes += take
 
     summary: dict[str, float] = {"episodes_evaluated": float(seen_episodes)}
     for cond in conditions:

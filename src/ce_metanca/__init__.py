@@ -45,6 +45,7 @@ from .solver import (
     focused_gibbs,
     greedy_sweep,
     hopfield_relaxation,
+    solve_batch,
     solve_query,
 )
 from .trainer import evaluate_split, train_model
@@ -84,6 +85,7 @@ __all__ = [
     "prepare_plot_data",
     "sample_episodic_batches",
     "save_config",
+    "solve_batch",
     "solve_query",
     "summarize_history",
     "timed_section",
