@@ -12,7 +12,7 @@ At deployment, all slow neural weights are frozen. Given solved support pairs $(
 
 ## Installation and Platform Requirements
 
-Tested on **macOS (Apple Silicon CPU)** with **Python 3.11.8**, **PyTorch 2.15.0**, **NumPy 2.4.6**, and **pytest 9.2.0**. Supported dependency bounds are declared in [pyproject.toml](pyproject.toml) (`Python >=3.10,<3.13`, `torch >=2.2,<3.0`, `numpy >=1.26,<3.0`). No custom CUDA extensions are needed; the same code runs on CPU and CUDA GPUs.
+Tested on **macOS (Apple Silicon CPU)** with **Python 3.11.8**, **PyTorch 2.15.0**, **NumPy 2.4.6**, and **pytest 9.2.0**. Supported dependency bounds are declared in [pyproject.toml](pyproject.toml) (`Python >=3.10,<3.14`, `torch >=2.2,<3.0`, `numpy >=1.26,<3.0`). No custom CUDA extensions are needed; the same code runs on CPU and CUDA GPUs.
 
 ```bash
 python3 -m venv .venv

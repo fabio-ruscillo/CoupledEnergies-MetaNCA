@@ -7,7 +7,7 @@ name = "ce-metanca"
 version = "0.1.0"
 description = "Coupled Energy MetaLearnNCA: closed-loop cellular meta-learning with classical energies for ARC grid reasoning"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10,<3.14"
 dependencies = [
     "numpy>=1.26,<3.0",
     "torch>=2.2,<3.0",
