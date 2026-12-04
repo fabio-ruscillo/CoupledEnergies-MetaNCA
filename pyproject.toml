@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ce-metanca"
+version = "0.1.0"
+description = "Coupled Energy MetaLearnNCA: closed-loop cellular meta-learning with classical energies for ARC grid reasoning"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "torch>=2.2,<3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10.0",
+    "coverage>=7.0,<8.0",
+]
+plots = [
+    "matplotlib>=3.8,<4.0",
+]
+
+[project.scripts]
+ce-metanca = "ce_metanca.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ce_metanca*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

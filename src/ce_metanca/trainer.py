@@ -1,0 +1,407 @@
+"""Algorithm 1 meta-training and Algorithm 2 frozen causal evaluation."""
+
+from dataclasses import asdict
+import json
+import math
+from pathlib import Path
+import time
+
+import torch
+
+from .analysis import summarize_history
+from .config import ProjectConfig, save_config
+from .data import RuleDataset, count_epoch_batches, sample_episodic_batches
+from .diagnostics import (
+    EpochAccumulator,
+    compute_grid_metrics,
+    format_epoch_line,
+    peak_memory_mb,
+    timed_section,
+)
+from .model import CEMetaNCA
+from .solver import solve_query
+
+
+def compute_learning_rate(
+    step: int, *, total_steps: int, warmup_steps: int, peak_lr: float, min_lr: float
+) -> float:
+    """Linear warmup followed by cosine decay in optimizer-update units."""
+    if warmup_steps > 0 and step < warmup_steps:
+        return peak_lr * float(step + 1) / float(warmup_steps)
+    if total_steps <= warmup_steps:
+        return peak_lr
+    progress = min(
+        1.0, float(step - warmup_steps) / float(total_steps - warmup_steps)
+    )
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr + (peak_lr - min_lr) * cosine
+
+
+def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+
+
+def _macro_mean(per_rule_scores: dict[str, list[float]]) -> float:
+    rule_means = [sum(vals) / len(vals) for vals in per_rule_scores.values() if vals]
+    return sum(rule_means) / len(rule_means) if rule_means else 0.0
+
+
+def _build_wrong_rule_programs(
+    model: CEMetaNCA,
+    dataset: RuleDataset,
+    split_name: str,
+    rule_ids: tuple[str, ...],
+    *,
+    support_shots: int,
+    device: torch.device,
+    generator: torch.Generator,
+    fallback_adapted: torch.Tensor,
+) -> torch.Tensor:
+    """Adapt each episode on a distinct rule from the same split when available."""
+    split_rules = dataset.splits[split_name]
+    if len(split_rules) < 2:
+        # Single-rule smoke splits have no alternative rule; fall back to batch roll.
+        return torch.roll(fallback_adapted, shifts=1, dims=0)
+
+    programs: list[torch.Tensor] = []
+    for rule_id in rule_ids:
+        other_rules = [rid for rid in split_rules if rid != rule_id]
+        pick = int(torch.randint(len(other_rules), (), generator=generator).item())
+        other_id = other_rules[pick]
+        x_bank = dataset.inputs[other_id]
+        y_bank = dataset.outputs[other_id]
+        perm = torch.randperm(x_bank.shape[0], generator=generator)[:support_shots]
+        w_sx = x_bank[perm].unsqueeze(0).to(device)
+        w_sy = y_bank[perm].unsqueeze(0).to(device)
+        w_prog, _ = model.adapt_rule(w_sx, w_sy)
+        programs.append(w_prog)
+    return torch.cat(programs, dim=0)
+
+
+@torch.no_grad()
+def evaluate_split(
+    model: CEMetaNCA,
+    dataset: RuleDataset,
+    split_name: str,
+    config: ProjectConfig,
+    *,
+    device: torch.device,
+    seed: int,
+    max_episodes: int | None = None,
+    include_causal_controls: bool = True,
+) -> dict[str, float]:
+    """Algorithm 2: frozen evaluation with causal controls, metrics, and timings."""
+    was_training = model.training
+    model.eval()
+
+    eval_gen = torch.Generator(device="cpu").manual_seed(seed)
+    batches = sample_episodic_batches(
+        dataset,
+        split_name,
+        support_shots=config.train.support_shots,
+        queries_per_episode=config.train.queries_per_episode,
+        batch_size=config.train.batch_size,
+        generator=eval_gen,
+        augment=False,
+    )
+
+    conditions = (
+        ("adapted", "empty", "wrong_rule") if include_causal_controls else ("adapted",)
+    )
+    per_rule: dict[str, dict[str, list[float]]] = {cond: {} for cond in conditions}
+    detail_keys = (
+        "cell_accuracy",
+        "changed_accuracy",
+        "unchanged_accuracy",
+        "edit_precision",
+        "edit_recall",
+    )
+    adapted_details: dict[str, dict[str, list[float]]] = {k: {} for k in detail_keys}
+    solver_attempts: list[float] = []
+    solver_stops: list[float] = []
+
+    seen_episodes = 0
+    adapted_episodes_timed = 0
+    adapted_queries_timed = 0
+    adapt_seconds = 0.0
+    solve_seconds = 0.0
+
+    with timed_section(device) as total_eval_time:
+        for batch in batches:
+            sx = batch.support_inputs.to(device)
+            sy = batch.support_targets.to(device)
+            qx = batch.query_inputs.to(device)
+            qy = batch.query_targets.to(device)
+
+            with timed_section(device) as adapt_timer:
+                adapted_rule, _ = model.adapt_rule(sx, sy)
+            adapt_seconds += adapt_timer.seconds
+            adapted_episodes_timed += sx.shape[0]
+
+            rule_map: dict[str, torch.Tensor] = {"adapted": adapted_rule}
+            if include_causal_controls:
+                rule_map["empty"] = model.empty_rule_program(
+                    sx.shape[0], device=device, dtype=adapted_rule.dtype
+                )
+                rule_map["wrong_rule"] = _build_wrong_rule_programs(
+                    model,
+                    dataset,
+                    split_name,
+                    batch.rule_ids,
+                    support_shots=config.train.support_shots,
+                    device=device,
+                    generator=eval_gen,
+                    fallback_adapted=adapted_rule,
+                )
+
+            batch_size, num_queries, _, _ = qx.shape
+            for b_idx in range(batch_size):
+                if max_episodes is not None and seen_episodes >= max_episodes:
+                    break
+                rule_id = batch.rule_ids[b_idx]
+                for cond in conditions:
+                    cond_rule = rule_map[cond][b_idx : b_idx + 1].expand(
+                        num_queries, -1, -1, -1
+                    )
+                    if cond == "adapted":
+                        with timed_section(device) as solve_timer:
+                            potentials = model.encode_query_energy(qx[b_idx], cond_rule)
+                            results = [
+                                solve_query(
+                                    potentials.slice_item(q_idx),
+                                    qx[b_idx, q_idx],
+                                    config.solver,
+                                    seed=seed + seen_episodes * 17 + q_idx,
+                                )
+                                for q_idx in range(num_queries)
+                            ]
+                        solve_seconds += solve_timer.seconds
+                        adapted_queries_timed += num_queries
+                        for res in results:
+                            solver_attempts.append(
+                                float(res.attempts.float().mean().item())
+                            )
+                            solver_stops.append(
+                                float(res.stopped.float().mean().item())
+                            )
+                    else:
+                        potentials = model.encode_query_energy(qx[b_idx], cond_rule)
+                        results = [
+                            solve_query(
+                                potentials.slice_item(q_idx),
+                                qx[b_idx, q_idx],
+                                config.solver,
+                                seed=seed + seen_episodes * 17 + q_idx,
+                            )
+                            for q_idx in range(num_queries)
+                        ]
+
+                    pred_stack = torch.stack([res.grid for res in results], dim=0)
+                    gm = compute_grid_metrics(pred_stack, qy[b_idx], qx[b_idx])
+                    per_rule[cond].setdefault(rule_id, []).append(gm.exact_grid)
+                    if cond == "adapted":
+                        for key in detail_keys:
+                            val = getattr(gm, key)
+                            if val is not None:
+                                adapted_details[key].setdefault(rule_id, []).append(val)
+                seen_episodes += 1
+
+            if max_episodes is not None and seen_episodes >= max_episodes:
+                break
+
+    summary: dict[str, float] = {"episodes_evaluated": float(seen_episodes)}
+    for cond in conditions:
+        summary[f"{cond}_exact_grid"] = _macro_mean(per_rule[cond])
+
+    if include_causal_controls:
+        summary["causal_gain_vs_empty"] = (
+            summary["adapted_exact_grid"] - summary["empty_exact_grid"]
+        )
+        summary["causal_gain_vs_wrong"] = (
+            summary["adapted_exact_grid"] - summary["wrong_rule_exact_grid"]
+        )
+
+    for key in detail_keys:
+        summary[f"adapted_{key}"] = _macro_mean(adapted_details[key])
+
+    summary["solver_mean_attempts"] = (
+        sum(solver_attempts) / len(solver_attempts) if solver_attempts else 0.0
+    )
+    summary["solver_early_stop_rate"] = (
+        sum(solver_stops) / len(solver_stops) if solver_stops else 0.0
+    )
+    summary["adapt_ms_per_episode"] = (
+        1000.0 * adapt_seconds / max(1, adapted_episodes_timed)
+    )
+    summary["solve_ms_per_query"] = (
+        1000.0 * solve_seconds / max(1, adapted_queries_timed)
+    )
+    summary["eval_sec"] = total_eval_time.seconds
+
+    if was_training:
+        model.train()
+    return summary
+
+
+def train_model(
+    dataset: RuleDataset,
+    config: ProjectConfig,
+    output_dir: str | Path,
+    *,
+    device: torch.device,
+    max_eval_episodes: int | None = None,
+    verbose: bool = False,
+) -> Path:
+    """Algorithm 1: episodic meta-training with zero-sync diagnostics and timings."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    save_config(config, out / "config.json")
+
+    torch.manual_seed(config.train.seed)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model = CEMetaNCA(config.model).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.train.lr,
+        weight_decay=config.train.weight_decay,
+    )
+
+    sample_gen = torch.Generator(device="cpu").manual_seed(config.train.seed)
+    nca_gen = torch.Generator(device=device).manual_seed(config.train.seed + 1000)
+
+    batches_per_epoch = count_epoch_batches(
+        dataset,
+        "train",
+        support_shots=config.train.support_shots,
+        queries_per_episode=config.train.queries_per_episode,
+        batch_size=config.train.batch_size,
+    )
+    total_steps = max(1, batches_per_epoch * config.train.epochs)
+
+    history_path = out / "history.jsonl"
+    history_path.write_text("", encoding="utf-8")
+    all_records: list[dict[str, float | int]] = []
+    best_val_exact = -1.0
+    step = 0
+    run_start = time.perf_counter()
+
+    for epoch in range(1, config.train.epochs + 1):
+        model.train()
+        tracker = EpochAccumulator()
+
+        with timed_section(device) as train_timer:
+            batches = sample_episodic_batches(
+                dataset,
+                "train",
+                support_shots=config.train.support_shots,
+                queries_per_episode=config.train.queries_per_episode,
+                batch_size=config.train.batch_size,
+                generator=sample_gen,
+                augment=True,
+            )
+            for batch in batches:
+                lr = compute_learning_rate(
+                    step,
+                    total_steps=total_steps,
+                    warmup_steps=config.train.warmup_steps,
+                    peak_lr=config.train.lr,
+                    min_lr=config.train.min_lr,
+                )
+                _set_lr(optimizer, lr)
+                optimizer.zero_grad(set_to_none=True)
+
+                loss, stats = model.episode_loss(
+                    batch.support_inputs.to(device),
+                    batch.support_targets.to(device),
+                    batch.query_inputs.to(device),
+                    batch.query_targets.to(device),
+                    train_cfg=config.train,
+                    generator=nca_gen,
+                )
+                loss.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), config.train.grad_clip
+                )
+                optimizer.step()
+
+                stats["grad_norm"] = torch.as_tensor(
+                    grad_norm, device=device, dtype=torch.float32
+                ).detach()
+                tracker.update(stats, batch_episodes=batch.support_inputs.shape[0])
+                step += 1
+
+        means = tracker.mean_dict()
+        train_sec = train_timer.seconds
+        record: dict[str, float | int] = {
+            "epoch": epoch,
+            "step": step,
+            "lr": float(optimizer.param_groups[0]["lr"]),
+            "train_loss": means.get("loss", 0.0),
+            "train_clean_pl": means.get("clean_pl", 0.0),
+            "train_bridge_pl": means.get("bridge_pl", 0.0),
+            "train_energy_reg": means.get("energy_reg", 0.0),
+            "train_support_pl": means.get("support_pl", 0.0),
+            "train_eta_first": means.get("eta_first", 0.0),
+            "train_eta_final": means.get("eta_final", 0.0),
+            "train_rule_rms": means.get("rule_rms", 0.0),
+            "train_grad_norm": means.get("grad_norm", 0.0),
+            "train_sec": train_sec,
+            "steps_per_sec": float(tracker.steps) / train_sec,
+            "episodes_per_sec": float(tracker.episodes) / train_sec,
+            "elapsed_sec": time.perf_counter() - run_start,
+            "peak_mem_mb": peak_memory_mb(device),
+        }
+
+        if epoch % config.train.eval_every == 0 or epoch == config.train.epochs:
+            val_metrics = evaluate_split(
+                model,
+                dataset,
+                "validation",
+                config,
+                device=device,
+                seed=config.train.seed + 5000,
+                max_episodes=max_eval_episodes,
+                include_causal_controls=True,
+            )
+            record.update(val_metrics)
+            record["elapsed_sec"] = time.perf_counter() - run_start
+            if val_metrics["adapted_exact_grid"] >= best_val_exact:
+                best_val_exact = val_metrics["adapted_exact_grid"]
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "step": step,
+                        "model_state": model.state_dict(),
+                        "config": asdict(config),
+                        "val_metrics": val_metrics,
+                    },
+                    out / "best.pt",
+                )
+
+        all_records.append(record)
+        with history_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        if verbose:
+            print(
+                format_epoch_line(record, total_epochs=config.train.epochs),
+                flush=True,
+            )
+
+    summary = summarize_history(all_records)
+    (out / "run_summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    torch.save(
+        {
+            "epoch": config.train.epochs,
+            "step": step,
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "config": asdict(config),
+        },
+        out / "last.pt",
+    )
+    return out / "best.pt" if (out / "best.pt").exists() else out / "last.pt"

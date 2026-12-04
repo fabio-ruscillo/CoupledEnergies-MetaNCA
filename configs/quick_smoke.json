@@ -1,0 +1,49 @@
+{
+  "model": {
+    "num_colors": 10,
+    "rule_grid_size": 4,
+    "rule_channels": 12,
+    "meta_hidden_channels": 8,
+    "meta_steps": 2,
+    "meta_mlp_hidden": 32,
+    "active_channels": 16,
+    "active_steps": 4,
+    "active_mlp_hidden": 32,
+    "energy_rank": 4,
+    "local_edge_hidden": 32,
+    "copy_bias_init": 1.0,
+    "firing_rate": 0.5,
+    "adaptation_rounds": 2,
+    "jitter_max_rounds": 3
+  },
+  "solver": {
+    "relax_steps": 5,
+    "relax_beta": 2.0,
+    "relax_eta": 0.5,
+    "gibbs_chains": 2,
+    "gibbs_moves": 32,
+    "gibbs_block": 8,
+    "temperature": 0.25,
+    "margin_threshold": 0.5,
+    "min_attempts": 8,
+    "greedy_sweeps": 1
+  },
+  "train": {
+    "support_shots": 1,
+    "queries_per_episode": 2,
+    "batch_size": 4,
+    "epochs": 3,
+    "lr": 0.002,
+    "min_lr": 0.0002,
+    "warmup_steps": 2,
+    "weight_decay": 0.0001,
+    "grad_clip": 1.0,
+    "bridge_weight": 0.35,
+    "bridge_min_rate": 0.25,
+    "bridge_max_rate": 1.0,
+    "energy_reg": 0.0001,
+    "support_loss_weight": 0.1,
+    "eval_every": 1,
+    "seed": 1
+  }
+}

@@ -1,0 +1,293 @@
+"""FP32 hybrid classical energy potentials, exact fields, and funnel margin losses."""
+
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+@dataclass(frozen=True)
+class EnergyPotentials:
+    """Explicit energy coefficients for a batch of grids."""
+
+    unary: Tensor
+    edge_right: Tensor
+    edge_down: Tensor
+    p: Tensor
+    q: Tensor
+    height: int
+    width: int
+
+    def slice_item(self, index: int) -> "EnergyPotentials":
+        """Extract a single-query EnergyPotentials view with batch size 1."""
+        return EnergyPotentials(
+            unary=self.unary[index : index + 1],
+            edge_right=self.edge_right[index : index + 1],
+            edge_down=self.edge_down[index : index + 1],
+            p=self.p[index : index + 1],
+            q=self.q[index : index + 1],
+            height=self.height,
+            width=self.width,
+        )
+
+
+def _make_edge_mlp(
+    active_channels: int, local_hidden: int, num_colors: int
+) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(2 * active_channels, local_hidden),
+        nn.ReLU(),
+        nn.Linear(local_hidden, num_colors * num_colors),
+    )
+
+
+class HybridEnergyHeads(nn.Module):
+    """Map contextual Active-NCA features H to FP32+ hybrid energy coefficients."""
+
+    def __init__(
+        self,
+        active_channels: int = 32,
+        num_colors: int = 10,
+        energy_rank: int = 8,
+        local_hidden: int = 64,
+        copy_bias_init: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.num_colors = num_colors
+        self.energy_rank = energy_rank
+
+        self.unary_head = nn.Linear(active_channels, num_colors)
+        self.copy_gate = nn.Linear(active_channels, 1)
+        # Positive initial copy-well bias starts grids near identity before editing.
+        nn.init.constant_(self.copy_gate.bias, copy_bias_init)
+
+        self.right_edge_mlp = _make_edge_mlp(active_channels, local_hidden, num_colors)
+        self.down_edge_mlp = _make_edge_mlp(active_channels, local_hidden, num_colors)
+        self.global_pq = nn.Linear(active_channels, 2 * num_colors * energy_rank)
+
+    def _eval_edges(
+        self,
+        mlp: nn.Module,
+        left_or_top: Tensor,
+        right_or_bottom: Tensor,
+        rows: int,
+        cols: int,
+    ) -> Tensor:
+        batch = left_or_top.shape[0]
+        c = self.num_colors
+        if rows == 0 or cols == 0:
+            return left_or_top.new_zeros(batch, rows, cols, c, c)
+        pairs = torch.cat((left_or_top, right_or_bottom), dim=-1)
+        return mlp(pairs).view(batch, rows, cols, c, c)
+
+    def forward(self, features: Tensor, input_grids: Tensor) -> EnergyPotentials:
+        """Compute FP32+ energy coefficients from H [B, N, C_act] and [B, H, W] X."""
+        batch, height, width = input_grids.shape
+        # Evaluate energy heads in at least FP32 so small margin differences survive.
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            head_dtype = self.unary_head.weight.dtype
+            work_dtype = (
+                torch.float64 if head_dtype == torch.float64 else torch.float32
+            )
+            h_work = features.to(work_dtype)
+            x_oh = F.one_hot(input_grids.long().flatten(1), self.num_colors).to(
+                work_dtype
+            )
+
+            unary = self.unary_head(h_work) - self.copy_gate(h_work) * x_oh
+            h_grid = h_work.view(batch, height, width, -1)
+
+            edge_right = self._eval_edges(
+                self.right_edge_mlp,
+                h_grid[:, :, :-1],
+                h_grid[:, :, 1:],
+                height,
+                width - 1,
+            )
+            edge_down = self._eval_edges(
+                self.down_edge_mlp,
+                h_grid[:, :-1, :],
+                h_grid[:, 1:, :],
+                height - 1,
+                width,
+            )
+
+            pq = self.global_pq(h_work).view(
+                batch, height * width, self.num_colors, 2, self.energy_rank
+            )
+            p = pq[..., 0, :]
+            q = pq[..., 1, :]
+
+        return EnergyPotentials(
+            unary=unary,
+            edge_right=edge_right,
+            edge_down=edge_down,
+            p=p,
+            q=q,
+            height=height,
+            width=width,
+        )
+
+
+def _as_beliefs(potentials: EnergyPotentials, state: Tensor) -> Tensor:
+    """Convert discrete [B, N] grids or soft [B, N, C] beliefs into [B, N, C]."""
+    num_colors = potentials.unary.shape[-1]
+    if state.dtype in (torch.int64, torch.int32, torch.int16, torch.uint8):
+        return F.one_hot(state.long(), num_colors).to(potentials.unary.dtype)
+    return state.to(potentials.unary.dtype)
+
+
+def compute_fields(potentials: EnergyPotentials, state: Tensor) -> Tensor:
+    """Compute exact per-site conditional costs D_i(c | state) of shape [B, N, C]."""
+    beliefs = _as_beliefs(potentials, state)
+    batch = beliefs.shape[0]
+    height, width = potentials.height, potentials.width
+    num_colors = potentials.unary.shape[-1]
+
+    b_grid = beliefs.view(batch, height, width, num_colors)
+    local = beliefs.new_zeros(batch, height, width, num_colors)
+
+    if width > 1:
+        local[:, :, :-1] += torch.einsum(
+            "brcuv,brcv->brcu", potentials.edge_right, b_grid[:, :, 1:]
+        )
+        local[:, :, 1:] += torch.einsum(
+            "brcu,brcuv->brcv", b_grid[:, :, :-1], potentials.edge_right
+        )
+
+    if height > 1:
+        local[:, :-1, :] += torch.einsum(
+            "brcuv,brcv->brcu", potentials.edge_down, b_grid[:, 1:, :]
+        )
+        local[:, 1:, :] += torch.einsum(
+            "brcu,brcuv->brcv", b_grid[:, :-1, :], potentials.edge_down
+        )
+
+    # Subtract each site's own factor contribution so self-interactions vanish.
+    active_p = torch.einsum("bnc,bncr->bnr", beliefs, potentials.p)
+    active_q = torch.einsum("bnc,bncr->bnr", beliefs, potentials.q)
+    other_p = active_p.sum(dim=1, keepdim=True) - active_p
+    other_q = active_q.sum(dim=1, keepdim=True) - active_q
+    global_pair = 0.5 * (
+        torch.einsum("bncr,bnr->bnc", potentials.p, other_q)
+        + torch.einsum("bncr,bnr->bnc", potentials.q, other_p)
+    )
+
+    flat_local = local.view(batch, height * width, num_colors)
+    return potentials.unary + flat_local + global_pair
+
+
+def compute_energy(potentials: EnergyPotentials, state: Tensor) -> Tensor:
+    """Evaluate total scalar energy E(state) of shape [B]."""
+    beliefs = _as_beliefs(potentials, state)
+    batch = beliefs.shape[0]
+    height, width = potentials.height, potentials.width
+    num_colors = potentials.unary.shape[-1]
+
+    unary_term = (beliefs * potentials.unary).sum(dim=(1, 2))
+    b_grid = beliefs.view(batch, height, width, num_colors)
+
+    local_term = beliefs.new_zeros(batch)
+    if width > 1:
+        local_term = local_term + torch.einsum(
+            "brcu,brcuv,brcv->b",
+            b_grid[:, :, :-1],
+            potentials.edge_right,
+            b_grid[:, :, 1:],
+        )
+    if height > 1:
+        local_term = local_term + torch.einsum(
+            "brcu,brcuv,brcv->b",
+            b_grid[:, :-1, :],
+            potentials.edge_down,
+            b_grid[:, 1:, :],
+        )
+
+    active_p = torch.einsum("bnc,bncr->bnr", beliefs, potentials.p)
+    active_q = torch.einsum("bnc,bncr->bnr", beliefs, potentials.q)
+    cross = (active_p.sum(dim=1) * active_q.sum(dim=1)).sum(dim=-1)
+    diagonal = (active_p * active_q).sum(dim=(1, 2))
+    global_term = 0.5 * (cross - diagonal)
+
+    return unary_term + local_term + global_term
+
+
+def free_energy(potentials: EnergyPotentials, beliefs: Tensor, beta: float) -> Tensor:
+    """Compute mean-field Hopfield free energy E(beliefs) - T * H(beliefs)."""
+    safe = beliefs.clamp_min(1e-12)
+    neg_entropy = (beliefs * safe.log()).sum(dim=(1, 2)) / beta
+    return compute_energy(potentials, beliefs) + neg_entropy
+
+
+def fixed_margin_cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
+    """Compute CE via softplus(-margin) to eliminate Softmax Collapse & Slingshot.
+
+    Follows Barron et al. (2026): excluding the target class from logsumexp keeps
+    target gradients exact across FP32 and BF16 even at high confidence margins.
+    """
+    work_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+    logits_fp = logits.to(work_dtype)
+    flat_logits = logits_fp.reshape(-1, logits_fp.shape[-1])
+    flat_targets = targets.reshape(-1).long()
+
+    target_logits = flat_logits.gather(-1, flat_targets[:, None])
+    is_target = F.one_hot(flat_targets, flat_logits.shape[-1]).bool()
+    others = torch.where(is_target, -torch.inf, flat_logits - target_logits)
+    margin = -torch.logsumexp(others, dim=-1)
+    return F.softplus(-margin).mean()
+
+
+def funnel_pseudolikelihood_loss(
+    potentials: EnergyPotentials,
+    input_grids: Tensor,
+    target_grids: Tensor,
+    *,
+    bridge_weight: float = 0.35,
+    bridge_min_rate: float = 0.25,
+    bridge_max_rate: float = 1.0,
+    energy_reg: float = 1e-4,
+    generator: torch.Generator | None = None,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Combine clean target PL with a discrete input-target bridge loss."""
+    flat_input = input_grids.long().flatten(1)
+    flat_target = target_grids.long().flatten(1)
+
+    clean_fields = compute_fields(potentials, flat_target)
+    clean_loss = fixed_margin_cross_entropy(-clean_fields, flat_target)
+
+    if bridge_weight > 0.0:
+        batch, sites = flat_input.shape
+        rates = torch.empty(batch, 1, device=flat_input.device).uniform_(
+            bridge_min_rate, bridge_max_rate, generator=generator
+        )
+        keep_input = torch.bernoulli(
+            rates.expand(batch, sites), generator=generator
+        ).bool()
+        bridge_state = torch.where(keep_input, flat_input, flat_target)
+        bridge_fields = compute_fields(potentials, bridge_state)
+        bridge_loss = fixed_margin_cross_entropy(-bridge_fields, flat_target)
+    else:
+        bridge_loss = clean_loss.new_zeros(())
+
+    reg = (
+        potentials.unary.square().mean()
+        + potentials.p.square().mean()
+        + potentials.q.square().mean()
+    )
+    if potentials.edge_right.numel() > 0:
+        reg = reg + potentials.edge_right.square().mean()
+    if potentials.edge_down.numel() > 0:
+        reg = reg + potentials.edge_down.square().mean()
+
+    total = (
+        (1.0 - bridge_weight) * clean_loss
+        + bridge_weight * bridge_loss
+        + energy_reg * reg
+    )
+    stats = {
+        "clean_pl": clean_loss.detach(),
+        "bridge_pl": bridge_loss.detach(),
+        "energy_reg": reg.detach(),
+    }
+    return total, stats

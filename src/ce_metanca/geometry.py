@@ -1,0 +1,71 @@
+"""Spatial coordinate features and episode-consistent grid augmentations."""
+
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor
+
+
+def _normalized_axis(
+    length: int, *, device: torch.device | None, dtype: torch.dtype
+) -> Tensor:
+    # A singleton axis maps to 0.0 so its normalized position stays centered.
+    if length == 1:
+        return torch.zeros(1, device=device, dtype=dtype)
+    return torch.linspace(-1.0, 1.0, length, device=device, dtype=dtype)
+
+
+def coordinate_features(
+    height: int,
+    width: int,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Build [3, H, W] normalized (y, x) coordinates and binary border mask."""
+    y_axis = _normalized_axis(height, device=device, dtype=dtype)
+    x_axis = _normalized_axis(width, device=device, dtype=dtype)
+    yy, xx = torch.meshgrid(y_axis, x_axis, indexing="ij")
+
+    border = torch.zeros(height, width, device=device, dtype=dtype)
+    border[0, :] = 1.0
+    border[-1, :] = 1.0
+    border[:, 0] = 1.0
+    border[:, -1] = 1.0
+    return torch.stack((yy, xx, border), dim=0)
+
+
+def rule_coordinates(
+    grid_size: int,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Build [G*G, 2] normalized coordinates for the abstract rule lattice."""
+    axis = _normalized_axis(grid_size, device=device, dtype=dtype)
+    yy, xx = torch.meshgrid(axis, axis, indexing="ij")
+    return torch.stack((yy.reshape(-1), xx.reshape(-1)), dim=-1)
+
+
+@dataclass(frozen=True)
+class GridTransform:
+    """Joint C4 rotation and bijective non-background color permutation."""
+
+    quarter_turns: int
+    palette: tuple[int, ...]
+
+    def apply(self, grids: Tensor) -> Tensor:
+        """Apply the same spatial and palette transform across an episode."""
+        rotated = torch.rot90(grids, self.quarter_turns, dims=(-2, -1))
+        lookup = torch.tensor(self.palette, device=grids.device, dtype=torch.long)
+        return lookup[rotated.long()]
+
+
+def sample_episode_transform(
+    num_colors: int, *, generator: torch.Generator
+) -> GridTransform:
+    """Sample one C4 rotation and palette bijection (0 fixed) for an episode."""
+    turns = int(torch.randint(4, (), generator=generator).item())
+    # Background color 0 remains invariant so empty canvas meaning is preserved.
+    foreground = torch.randperm(num_colors - 1, generator=generator) + 1
+    return GridTransform(turns, (0, *foreground.tolist()))

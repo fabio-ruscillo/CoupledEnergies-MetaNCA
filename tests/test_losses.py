@@ -1,0 +1,44 @@
+"""Unit tests for Fixed Margin Cross-Entropy and Funnel Pseudolikelihood."""
+
+import torch
+
+from ce_metanca.energy import (
+    EnergyPotentials,
+    fixed_margin_cross_entropy,
+    funnel_pseudolikelihood_loss,
+)
+
+
+def test_fixed_margin_ce_avoids_softmax_collapse_at_high_margin():
+    """Verify target gradient stays nonzero and zero-sum past margin 16.6 in FP32."""
+    # Margin is 20.0, beyond standard float32 softmax precision cliff (~16.6).
+    logits = torch.tensor([[20.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    target = torch.tensor([0])
+    loss = fixed_margin_cross_entropy(logits, target)
+    loss.backward()
+    grad = logits.grad[0]
+    assert loss.item() > 0.0
+    assert grad[0].item() < 0.0
+    torch.testing.assert_close(grad.sum(), torch.tensor(0.0), atol=1e-12, rtol=0.0)
+
+
+def test_funnel_pl_loss_matches_clean_loss_when_bridge_weight_is_zero():
+    """Verify bridge_weight=0 reduces funnel_pseudolikelihood_loss to clean PL."""
+    unary = torch.zeros(1, 4, 3)
+    unary[:, :, 1] = -2.0
+    pot = EnergyPotentials(
+        unary=unary,
+        edge_right=torch.zeros(1, 2, 1, 3, 3),
+        edge_down=torch.zeros(1, 1, 2, 3, 3),
+        p=torch.zeros(1, 4, 3, 2),
+        q=torch.zeros(1, 4, 3, 2),
+        height=2,
+        width=2,
+    )
+    inp = torch.zeros(1, 2, 2, dtype=torch.long)
+    targ = torch.ones(1, 2, 2, dtype=torch.long)
+    loss, stats = funnel_pseudolikelihood_loss(
+        pot, inp, targ, bridge_weight=0.0, energy_reg=0.0
+    )
+    torch.testing.assert_close(loss, stats["clean_pl"])
+    assert stats["bridge_pl"].item() == 0.0
