@@ -31,11 +31,11 @@
   "train": {
     "support_shots": 1,
     "queries_per_episode": 4,
-    "batch_size": 128,
+    "batch_size": 32,
     "epochs": 120,
-    "lr": 0.003,
+    "lr": 0.002,
     "min_lr": 0.0001,
-    "warmup_steps": 150,
+    "warmup_steps": 250,
     "weight_decay": 0.0005,
     "grad_clip": 1.0,
     "bridge_weight": 0.35,
@@ -45,7 +45,7 @@
     "support_loss_weight": 0.0,
     "eval_every": 20,
     "max_val_episodes": 64,
-    "use_amp": true,
+    "use_amp": false,
     "seed": 1
   }
 }

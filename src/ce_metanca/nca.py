@@ -36,16 +36,10 @@ class CellPerception(nn.Module):
         self.include_dilated_laplacian = include_dilated_laplacian
 
         base = build_perception_kernels()
-        # Repeat per channel so depthwise conv2d keeps each channel independent.
-        self.register_buffer(
-            "weight", base.repeat(in_channels, 1, 1, 1), persistent=False
-        )
+        # Store shared 1-channel kernels; folding C into batch uses fast groups=1 conv.
+        self.register_buffer("weight", base, persistent=False)
         if include_dilated_laplacian:
-            self.register_buffer(
-                "dilated_lap_weight",
-                base[3:4].repeat(in_channels, 1, 1, 1),
-                persistent=False,
-            )
+            self.register_buffer("dilated_lap_weight", base[3:4], persistent=False)
 
     @property
     def num_filters(self) -> int:
@@ -53,20 +47,14 @@ class CellPerception(nn.Module):
 
     def forward(self, state: Tensor) -> Tensor:
         """Return [B, num_filters * C, H, W] perceived neighborhood features."""
+        batch, channels, height, width = state.shape
+        flat = state.reshape(batch * channels, 1, height, width)
         weight = self.weight.to(state.dtype)
         if self.circular:
-            local = F.conv2d(
-                F.pad(state, (1, 1, 1, 1), mode="circular"),
-                weight,
-                groups=self.in_channels,
-            )
+            local = F.conv2d(F.pad(flat, (1, 1, 1, 1), mode="circular"), weight)
         else:
-            # Native zero padding avoids allocating an extra padded tensor per step.
-            local = F.conv2d(state, weight, padding=1, groups=self.in_channels)
-        # Reorder [B, C, 4, H, W] -> [B, 4*C, H, W] so per-channel filters stay grouped.
-        grouped = local.view(
-            state.shape[0], self.in_channels, 4, state.shape[2], state.shape[3]
-        ).flatten(1, 2)
+            local = F.conv2d(flat, weight, padding=1)
+        grouped = local.view(batch, channels * 4, height, width)
         if not self.include_dilated_laplacian:
             return grouped
 
@@ -74,16 +62,11 @@ class CellPerception(nn.Module):
         lap_w = self.dilated_lap_weight.to(state.dtype)
         if self.circular:
             lap_d2 = F.conv2d(
-                F.pad(state, (2, 2, 2, 2), mode="circular"),
-                lap_w,
-                groups=self.in_channels,
-                dilation=2,
+                F.pad(flat, (2, 2, 2, 2), mode="circular"), lap_w, dilation=2
             )
         else:
-            lap_d2 = F.conv2d(
-                state, lap_w, padding=2, groups=self.in_channels, dilation=2
-            )
-        return torch.cat((grouped, lap_d2), dim=1)
+            lap_d2 = F.conv2d(flat, lap_w, padding=2, dilation=2)
+        return torch.cat((grouped, lap_d2.view(batch, channels, height, width)), dim=1)
 
 
 class CellularUpdateBlock(nn.Module):

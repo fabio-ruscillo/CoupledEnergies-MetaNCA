@@ -138,8 +138,43 @@ def _as_beliefs(potentials: EnergyPotentials, state: Tensor) -> Tensor:
     return state.to(potentials.unary.dtype)
 
 
+def _compute_discrete_fields(potentials: EnergyPotentials, z_flat: Tensor) -> Tensor:
+    """Fast index-gather fields for discrete [B, N] grids (avoids one-hot einsums)."""
+    batch, num_sites = z_flat.shape
+    height, width = potentials.height, potentials.width
+    num_colors = potentials.unary.shape[-1]
+    z_grid = z_flat.long().view(batch, height, width)
+
+    local = potentials.unary.new_zeros(batch, height, width, num_colors)
+    if width > 1:
+        idx_r = z_grid[:, :, 1:, None, None].expand(-1, -1, -1, num_colors, 1)
+        local[:, :, :-1] += potentials.edge_right.gather(-1, idx_r).squeeze(-1)
+        idx_l = z_grid[:, :, :-1, None, None].expand(-1, -1, -1, 1, num_colors)
+        local[:, :, 1:] += potentials.edge_right.gather(-2, idx_l).squeeze(-2)
+    if height > 1:
+        idx_d = z_grid[:, 1:, :, None, None].expand(-1, -1, -1, num_colors, 1)
+        local[:, :-1, :] += potentials.edge_down.gather(-1, idx_d).squeeze(-1)
+        idx_u = z_grid[:, :-1, :, None, None].expand(-1, -1, -1, 1, num_colors)
+        local[:, 1:, :] += potentials.edge_down.gather(-2, idx_u).squeeze(-2)
+
+    rank = potentials.p.shape[-1]
+    z_idx = z_flat.long()[:, :, None, None].expand(-1, -1, 1, rank)
+    active_p = potentials.p.gather(2, z_idx).squeeze(2)
+    active_q = potentials.q.gather(2, z_idx).squeeze(2)
+    other_p = active_p.sum(dim=1, keepdim=True) - active_p
+    other_q = active_q.sum(dim=1, keepdim=True) - active_q
+    global_pair = 0.5 * (
+        torch.einsum("bncr,bnr->bnc", potentials.p, other_q)
+        + torch.einsum("bncr,bnr->bnc", potentials.q, other_p)
+    )
+    return potentials.unary + local.view(batch, num_sites, num_colors) + global_pair
+
+
 def compute_fields(potentials: EnergyPotentials, state: Tensor) -> Tensor:
     """Compute exact per-site conditional costs D_i(c | state) of shape [B, N, C]."""
+    if state.dtype in (torch.int64, torch.int32, torch.int16, torch.uint8):
+        return _compute_discrete_fields(potentials, state)
+
     beliefs = _as_beliefs(potentials, state)
     batch = beliefs.shape[0]
     height, width = potentials.height, potentials.width

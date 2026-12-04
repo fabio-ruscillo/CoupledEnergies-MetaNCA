@@ -3,10 +3,13 @@
 from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
 import time
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
 from .analysis import summarize_history
 from .config import ProjectConfig, save_config
@@ -244,6 +247,26 @@ def evaluate_split(
     return summary
 
 
+def _init_distributed(
+    device: torch.device,
+) -> tuple[int, int, torch.device, bool]:
+    """Initialize NCCL process group when launched under torchrun (WORLD_SIZE > 1)."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return 0, 1, device, False
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    backend = "nccl" if torch.cuda.is_available() else "gloo"
+    if not dist.is_initialized():
+        dist.init_process_group(backend=backend)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        ddp_device = torch.device(f"cuda:{local_rank}")
+    else:
+        ddp_device = torch.device("cpu")
+    return rank, world_size, ddp_device, True
+
+
 def train_model(
     dataset: RuleDataset,
     config: ProjectConfig,
@@ -253,26 +276,36 @@ def train_model(
     max_eval_episodes: int | None = None,
     verbose: bool = False,
 ) -> Path:
-    """Algorithm 1: episodic meta-training with zero-sync diagnostics and timings."""
+    """Algorithm 1: episodic meta-training with optional multi-GPU DDP and timings."""
+    rank, world_size, device, is_ddp = _init_distributed(device)
+    is_main = rank == 0
     out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    save_config(config, out / "config.json")
+    if is_main:
+        out.mkdir(parents=True, exist_ok=True)
+        save_config(config, out / "config.json")
 
     torch.manual_seed(config.train.seed)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-        torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
 
-    if verbose:
+    if verbose and is_main:
         dev_label = (
-            f"{device} ({torch.cuda.get_device_name(device)})"
+            f"{world_size}x {torch.cuda.get_device_name(device)}"
             if device.type == "cuda"
             else str(device)
         )
         print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
 
-    model = CEMetaNCA(config.model).to(device)
+    raw_model = CEMetaNCA(config.model).to(device)
+    model: torch.nn.Module = (
+        DistributedDataParallel(
+            raw_model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+        )
+        if is_ddp
+        else raw_model
+    )
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=config.train.lr,
@@ -280,7 +313,9 @@ def train_model(
     )
 
     sample_gen = torch.Generator(device="cpu").manual_seed(config.train.seed)
-    nca_gen = torch.Generator(device=device).manual_seed(config.train.seed + 1000)
+    nca_gen = torch.Generator(device=device).manual_seed(
+        config.train.seed + 1000 + rank
+    )
 
     batches_per_epoch = count_epoch_batches(
         dataset,
@@ -289,7 +324,8 @@ def train_model(
         queries_per_episode=config.train.queries_per_episode,
         batch_size=config.train.batch_size,
     )
-    total_steps = max(1, batches_per_epoch * config.train.epochs)
+    steps_per_epoch = max(1, batches_per_epoch // world_size)
+    total_steps = max(1, steps_per_epoch * config.train.epochs)
 
     use_amp = config.train.use_amp and device.type == "cuda"
     amp_dtype = (
@@ -301,141 +337,161 @@ def train_model(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     history_path = out / "history.jsonl"
-    history_path.write_text("", encoding="utf-8")
+    if is_main:
+        history_path.write_text("", encoding="utf-8")
     all_records: list[dict[str, float | int]] = []
     best_val_exact = -1.0
     step = 0
     run_start = time.perf_counter()
 
-    for epoch in range(1, config.train.epochs + 1):
-        model.train()
-        tracker = EpochAccumulator()
+    try:
+        for epoch in range(1, config.train.epochs + 1):
+            model.train()
+            tracker = EpochAccumulator()
 
-        with timed_section(device) as train_timer:
-            batches = sample_episodic_batches(
-                dataset,
-                "train",
-                support_shots=config.train.support_shots,
-                queries_per_episode=config.train.queries_per_episode,
-                batch_size=config.train.batch_size,
-                generator=sample_gen,
-                augment=True,
-            )
-            for batch in batches:
-                lr = compute_learning_rate(
-                    step,
-                    total_steps=total_steps,
-                    warmup_steps=config.train.warmup_steps,
-                    peak_lr=config.train.lr,
-                    min_lr=config.train.min_lr,
+            with timed_section(device) as train_timer:
+                batches = sample_episodic_batches(
+                    dataset,
+                    "train",
+                    support_shots=config.train.support_shots,
+                    queries_per_episode=config.train.queries_per_episode,
+                    batch_size=config.train.batch_size,
+                    generator=sample_gen,
+                    augment=True,
                 )
-                _set_lr(optimizer, lr)
-                optimizer.zero_grad(set_to_none=True)
-
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    loss, stats = model.episode_loss(
-                        batch.support_inputs.to(device, non_blocking=True),
-                        batch.support_targets.to(device, non_blocking=True),
-                        batch.query_inputs.to(device, non_blocking=True),
-                        batch.query_targets.to(device, non_blocking=True),
-                        train_cfg=config.train,
-                        generator=nca_gen,
-                    )
-                if use_scaler:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), config.train.grad_clip
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), config.train.grad_clip
-                    )
-                    optimizer.step()
-
-                stats["grad_norm"] = torch.as_tensor(
-                    grad_norm, device=device, dtype=torch.float32
-                ).detach()
-                tracker.update(stats, batch_episodes=batch.support_inputs.shape[0])
-                step += 1
-
-        means = tracker.mean_dict()
-        train_sec = train_timer.seconds
-        record: dict[str, float | int] = {
-            "epoch": epoch,
-            "step": step,
-            "lr": float(optimizer.param_groups[0]["lr"]),
-            "train_loss": means.get("loss", 0.0),
-            "train_clean_pl": means.get("clean_pl", 0.0),
-            "train_bridge_pl": means.get("bridge_pl", 0.0),
-            "train_energy_reg": means.get("energy_reg", 0.0),
-            "train_support_pl": means.get("support_pl", 0.0),
-            "train_eta_first": means.get("eta_first", 0.0),
-            "train_eta_final": means.get("eta_final", 0.0),
-            "train_rule_rms": means.get("rule_rms", 0.0),
-            "train_grad_norm": means.get("grad_norm", 0.0),
-            "train_sec": train_sec,
-            "steps_per_sec": float(tracker.steps) / train_sec,
-            "episodes_per_sec": float(tracker.episodes) / train_sec,
-            "elapsed_sec": time.perf_counter() - run_start,
-            "peak_mem_mb": peak_memory_mb(device),
-        }
-
-        if epoch % config.train.eval_every == 0 or epoch == config.train.epochs:
-            eval_cap = (
-                max_eval_episodes
-                if max_eval_episodes is not None
-                else config.train.max_val_episodes
-            )
-            val_metrics = evaluate_split(
-                model,
-                dataset,
-                "validation",
-                config,
-                device=device,
-                seed=config.train.seed + 5000,
-                max_episodes=eval_cap,
-                include_causal_controls=True,
-            )
-            record.update(val_metrics)
-            record["elapsed_sec"] = time.perf_counter() - run_start
-            if val_metrics["adapted_exact_grid"] >= best_val_exact:
-                best_val_exact = val_metrics["adapted_exact_grid"]
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "step": step,
-                        "model_state": model.state_dict(),
-                        "config": asdict(config),
-                        "val_metrics": val_metrics,
-                    },
-                    out / "best.pt",
+                usable = (
+                    (len(batches) // world_size) * world_size
+                    if is_ddp
+                    else len(batches)
                 )
+                my_batches = batches[rank:usable:world_size]
 
-        all_records.append(record)
-        with history_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
-        if verbose:
-            print(
-                format_epoch_line(record, total_epochs=config.train.epochs),
-                flush=True,
+                for batch in my_batches:
+                    lr = compute_learning_rate(
+                        step,
+                        total_steps=total_steps,
+                        warmup_steps=config.train.warmup_steps,
+                        peak_lr=config.train.lr,
+                        min_lr=config.train.min_lr,
+                    )
+                    _set_lr(optimizer, lr)
+                    optimizer.zero_grad(set_to_none=True)
+
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        loss, stats = model(
+                            batch.support_inputs.to(device, non_blocking=True),
+                            batch.support_targets.to(device, non_blocking=True),
+                            batch.query_inputs.to(device, non_blocking=True),
+                            batch.query_targets.to(device, non_blocking=True),
+                            train_cfg=config.train,
+                            generator=nca_gen,
+                        )
+                    if use_scaler:
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), config.train.grad_clip
+                        )
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        loss.backward()
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), config.train.grad_clip
+                        )
+                        optimizer.step()
+
+                    stats["grad_norm"] = torch.as_tensor(
+                        grad_norm, device=device, dtype=torch.float32
+                    ).detach()
+                    tracker.update(
+                        stats, batch_episodes=batch.support_inputs.shape[0] * world_size
+                    )
+                    step += 1
+
+            if is_main:
+                means = tracker.mean_dict()
+                train_sec = train_timer.seconds
+                record: dict[str, float | int] = {
+                    "epoch": epoch,
+                    "step": step,
+                    "lr": float(optimizer.param_groups[0]["lr"]),
+                    "train_loss": means.get("loss", 0.0),
+                    "train_clean_pl": means.get("clean_pl", 0.0),
+                    "train_bridge_pl": means.get("bridge_pl", 0.0),
+                    "train_energy_reg": means.get("energy_reg", 0.0),
+                    "train_support_pl": means.get("support_pl", 0.0),
+                    "train_eta_first": means.get("eta_first", 0.0),
+                    "train_eta_final": means.get("eta_final", 0.0),
+                    "train_rule_rms": means.get("rule_rms", 0.0),
+                    "train_grad_norm": means.get("grad_norm", 0.0),
+                    "train_sec": train_sec,
+                    "steps_per_sec": float(tracker.steps) / train_sec,
+                    "episodes_per_sec": float(tracker.episodes) / train_sec,
+                    "elapsed_sec": time.perf_counter() - run_start,
+                    "peak_mem_mb": peak_memory_mb(device),
+                }
+
+                if epoch % config.train.eval_every == 0 or epoch == config.train.epochs:
+                    eval_cap = (
+                        max_eval_episodes
+                        if max_eval_episodes is not None
+                        else config.train.max_val_episodes
+                    )
+                    val_metrics = evaluate_split(
+                        raw_model,
+                        dataset,
+                        "validation",
+                        config,
+                        device=device,
+                        seed=config.train.seed + 5000,
+                        max_episodes=eval_cap,
+                        include_causal_controls=True,
+                    )
+                    record.update(val_metrics)
+                    record["elapsed_sec"] = time.perf_counter() - run_start
+                    if val_metrics["adapted_exact_grid"] >= best_val_exact:
+                        best_val_exact = val_metrics["adapted_exact_grid"]
+                        torch.save(
+                            {
+                                "epoch": epoch,
+                                "step": step,
+                                "model_state": raw_model.state_dict(),
+                                "config": asdict(config),
+                                "val_metrics": val_metrics,
+                            },
+                            out / "best.pt",
+                        )
+
+                all_records.append(record)
+                with history_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record) + "\n")
+                if verbose:
+                    print(
+                        format_epoch_line(record, total_epochs=config.train.epochs),
+                        flush=True,
+                    )
+
+            if is_ddp:
+                dist.barrier()
+
+        if is_main:
+            summary = summarize_history(all_records)
+            (out / "run_summary.json").write_text(
+                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
             )
+            torch.save(
+                {
+                    "epoch": config.train.epochs,
+                    "step": step,
+                    "model_state": raw_model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "config": asdict(config),
+                },
+                out / "last.pt",
+            )
+    finally:
+        if is_ddp and dist.is_initialized():
+            dist.destroy_process_group()
 
-    summary = summarize_history(all_records)
-    (out / "run_summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
-    )
-    torch.save(
-        {
-            "epoch": config.train.epochs,
-            "step": step,
-            "model_state": model.state_dict(),
-            "optimizer_state": optimizer.state_dict(),
-            "config": asdict(config),
-        },
-        out / "last.pt",
-    )
     return out / "best.pt" if (out / "best.pt").exists() else out / "last.pt"

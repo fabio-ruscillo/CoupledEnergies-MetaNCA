@@ -166,6 +166,26 @@ class CEMetaNCA(nn.Module):
 
         return programs[-1], AdaptationTrace(tuple(programs), tuple(gates))
 
+    def forward(
+        self,
+        support_inputs: Tensor,
+        support_targets: Tensor,
+        query_inputs: Tensor,
+        query_targets: Tensor,
+        *,
+        train_cfg: TrainConfig,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Delegate forward() to episode_loss() so DistributedDataParallel hooks run."""
+        return self.episode_loss(
+            support_inputs,
+            support_targets,
+            query_inputs,
+            query_targets,
+            train_cfg=train_cfg,
+            generator=generator,
+        )
+
     def episode_loss(
         self,
         support_inputs: Tensor,
