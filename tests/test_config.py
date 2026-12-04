@@ -66,6 +66,12 @@ def test_train_config_rejects_nonpositive_episodes_per_rule():
         TrainConfig(episodes_per_rule=0)
 
 
+def test_train_config_rejects_unknown_lr_schedule():
+    """Verify lr_schedule only accepts 'cosine' or 'inv_sqrt'."""
+    with pytest.raises(ValueError, match="lr_schedule"):
+        TrainConfig(lr_schedule="step")
+
+
 def test_config_json_roundtrip(tmp_path):
     """Verify saving and loading a ProjectConfig preserves every user parameter."""
     original = ProjectConfig(

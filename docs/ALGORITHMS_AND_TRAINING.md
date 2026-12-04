@@ -64,7 +64,9 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `episodes_per_rule` | `None` | Optional cap on sampled episodes per rule per epoch (`None` uses full bank) |
 | `batch_size` | `32` | Parallel episodes per optimizer step |
 | `epochs` | `200` | Training meta-epochs |
-| `lr` / `min_lr` | `2e-3` / `1e-4` | Peak and final cosine AdamW learning rates |
+| `lr` / `min_lr` | `2e-3` / `1e-4` | Peak and asymptotic AdamW learning rates |
+| `lr_schedule` | `"cosine"` | Learning-rate decay curve (`"cosine"` or horizon-free `"inv_sqrt"`) |
+| `lr_decay_steps` | `8000` | Characteristic step scale $\tau$ for `"inv_sqrt"` decay |
 | `warmup_steps` | `500` | Linear warmup duration in optimizer updates |
 | `weight_decay` | `5e-4` | AdamW weight decay |
 | `grad_clip` | `1.0` | Global L2 gradient norm clipping threshold |

@@ -31,6 +31,7 @@ def _run_train(args: argparse.Namespace) -> None:
         args.output,
         device=_resolve_device(args.device),
         max_eval_episodes=args.max_eval_episodes,
+        resume_from=args.resume,
         verbose=not args.quiet,
     )
     if not args.quiet:
@@ -129,6 +130,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--device", default="auto", help="Torch device (auto, cpu, cuda)."
     )
     p_train.add_argument("--max-eval-episodes", type=int, default=None)
+    p_train.add_argument(
+        "--resume", default=None, help="Optional path to last.pt to resume training."
+    )
     p_train.add_argument("--quiet", action="store_true", help="Suppress stdout logs.")
     p_train.set_defaults(func=_run_train)
 

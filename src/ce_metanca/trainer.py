@@ -28,11 +28,22 @@ from .solver import solve_batch
 
 
 def compute_learning_rate(
-    step: int, *, total_steps: int, warmup_steps: int, peak_lr: float, min_lr: float
+    step: int,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    peak_lr: float,
+    min_lr: float,
+    schedule: str = "cosine",
+    decay_steps: int = 8000,
 ) -> float:
-    """Linear warmup followed by cosine decay in optimizer-update units."""
+    """Linear warmup followed by cosine or horizon-free inverse-sqrt decay."""
     if warmup_steps > 0 and step < warmup_steps:
         return peak_lr * float(step + 1) / float(warmup_steps)
+    if schedule == "inv_sqrt":
+        elapsed = max(0, step - warmup_steps)
+        scale = 1.0 / math.sqrt(1.0 + float(elapsed) / float(max(1, decay_steps)))
+        return min_lr + (peak_lr - min_lr) * scale
     if total_steps <= warmup_steps:
         return peak_lr
     progress = min(
@@ -335,6 +346,37 @@ def _init_distributed(
     return rank, world_size, ddp_device, True
 
 
+def _save_last_checkpoint(
+    path: Path,
+    *,
+    epoch: int,
+    step: int,
+    raw_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    config: ProjectConfig,
+    best_exact_key: tuple[float, float],
+    best_val_loss: float,
+    val_exact_ema: float | None,
+    elapsed_sec: float,
+    sample_gen: torch.Generator,
+) -> None:
+    torch.save(
+        {
+            "epoch": epoch,
+            "step": step,
+            "model_state": _clean_state_dict(raw_model),
+            "optimizer_state": optimizer.state_dict(),
+            "config": asdict(config),
+            "best_exact_key": [best_exact_key[0], best_exact_key[1]],
+            "best_val_loss": best_val_loss,
+            "val_exact_ema": val_exact_ema,
+            "elapsed_sec": elapsed_sec,
+            "sample_rng_state": sample_gen.get_state(),
+        },
+        path,
+    )
+
+
 def train_model(
     dataset: RuleDataset,
     config: ProjectConfig,
@@ -342,9 +384,14 @@ def train_model(
     *,
     device: torch.device,
     max_eval_episodes: int | None = None,
+    resume_from: str | Path | None = None,
     verbose: bool = False,
 ) -> Path:
-    """Algorithm 1: episodic meta-training with optional multi-GPU DDP and timings."""
+    """Algorithm 1: episodic meta-training with optional resume, DDP, and timings."""
+    resume_path = Path(resume_from) if resume_from is not None else None
+    if resume_path is not None and not resume_path.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
+
     rank, world_size, device, is_ddp = _init_distributed(device)
     is_main = rank == 0
     out = Path(output_dir)
@@ -357,15 +404,26 @@ def train_model(
         torch.cuda.reset_peak_memory_stats(device)
         torch.set_float32_matmul_precision("high")
 
+    raw_model = CEMetaNCA(config.model).to(device)
+    resume_ckpt: dict[str, Any] | None = None
+    if resume_path is not None:
+        resume_ckpt = torch.load(resume_path, map_location=device, weights_only=True)
+        raw_model.load_state_dict(resume_ckpt["model_state"])
+
     if verbose and is_main:
         dev_label = (
             f"{world_size}x {torch.cuda.get_device_name(device)}"
             if device.type == "cuda"
             else str(device)
         )
-        print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
-
-    raw_model = CEMetaNCA(config.model).to(device)
+        if resume_ckpt is not None:
+            print(
+                f"Resuming CE-MetaNCA on {dev_label} from epoch "
+                f"{int(resume_ckpt['epoch']) + 1}/{config.train.epochs}",
+                flush=True,
+            )
+        else:
+            print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
     if config.train.compile_model and device.type == "cuda":
         # Fuse recurrent stencil and linear NCA steps without DDP graph breaks.
         compiled_active: Any = torch.compile(raw_model.active_nca)
@@ -386,10 +444,15 @@ def train_model(
         lr=config.train.lr,
         weight_decay=config.train.weight_decay,
     )
+    if resume_ckpt is not None and "optimizer_state" in resume_ckpt:
+        optimizer.load_state_dict(resume_ckpt["optimizer_state"])
 
     sample_gen = torch.Generator(device="cpu").manual_seed(config.train.seed)
+    if resume_ckpt is not None and "sample_rng_state" in resume_ckpt:
+        sample_gen.set_state(resume_ckpt["sample_rng_state"].cpu())
+    step_offset = int(resume_ckpt["step"]) if resume_ckpt else 0
     nca_gen = torch.Generator(device=device).manual_seed(
-        config.train.seed + 1000 + rank
+        config.train.seed + 1000 + rank + step_offset
     )
 
     batches_per_epoch = count_epoch_batches(
@@ -413,17 +476,43 @@ def train_model(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     history_path = out / "history.jsonl"
-    if is_main:
-        history_path.write_text("", encoding="utf-8")
     all_records: list[dict[str, float | int]] = []
     best_exact_key: tuple[float, float] = (-1.0, float("-inf"))
     best_val_loss = float("inf")
     val_exact_ema: float | None = None
+    start_epoch = 1
     step = 0
+    prior_elapsed = 0.0
+
+    if resume_ckpt is not None:
+        saved_epoch = int(resume_ckpt["epoch"])
+        start_epoch = saved_epoch + 1
+        step = int(resume_ckpt["step"])
+        prior_elapsed = float(resume_ckpt.get("elapsed_sec", 0.0))
+        if "best_exact_key" in resume_ckpt:
+            pair = resume_ckpt["best_exact_key"]
+            best_exact_key = (float(pair[0]), float(pair[1]))
+        best_val_loss = float(resume_ckpt.get("best_val_loss", best_val_loss))
+        raw_ema = resume_ckpt.get("val_exact_ema")
+        val_exact_ema = float(raw_ema) if raw_ema is not None else None
+        if is_main and history_path.is_file():
+            for line in history_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if int(rec["epoch"]) <= saved_epoch:
+                    all_records.append(rec)
+            history_path.write_text(
+                "".join(json.dumps(r) + "\n" for r in all_records),
+                encoding="utf-8",
+            )
+    elif is_main:
+        history_path.write_text("", encoding="utf-8")
+
     run_start = time.perf_counter()
 
     try:
-        for epoch in range(1, config.train.epochs + 1):
+        for epoch in range(start_epoch, config.train.epochs + 1):
             model.train()
             tracker = EpochAccumulator()
 
@@ -452,6 +541,8 @@ def train_model(
                         warmup_steps=config.train.warmup_steps,
                         peak_lr=config.train.lr,
                         min_lr=config.train.min_lr,
+                        schedule=config.train.lr_schedule,
+                        decay_steps=config.train.lr_decay_steps,
                     )
                     _set_lr(optimizer, lr)
                     optimizer.zero_grad(set_to_none=True)
@@ -510,7 +601,7 @@ def train_model(
                     "train_sec": train_sec,
                     "steps_per_sec": float(tracker.steps) / train_sec,
                     "episodes_per_sec": float(tracker.episodes) / train_sec,
-                    "elapsed_sec": time.perf_counter() - run_start,
+                    "elapsed_sec": prior_elapsed + (time.perf_counter() - run_start),
                     "peak_mem_mb": peak_memory_mb(device),
                 }
 
@@ -561,7 +652,8 @@ def train_model(
                     record["eval_sec"] = (
                         val_metrics["eval_sec"] + train_probe["eval_sec"]
                     )
-                    record["elapsed_sec"] = time.perf_counter() - run_start
+                    cur_elapsed = prior_elapsed + (time.perf_counter() - run_start)
+                    record["elapsed_sec"] = cur_elapsed
                     ckpt_payload = {
                         "epoch": epoch,
                         "step": step,
@@ -579,6 +671,19 @@ def train_model(
                     if val_metrics["eval_loss"] < best_val_loss:
                         best_val_loss = val_metrics["eval_loss"]
                         torch.save(ckpt_payload, out / "best_loss.pt")
+                    _save_last_checkpoint(
+                        out / "last.pt",
+                        epoch=epoch,
+                        step=step,
+                        raw_model=raw_model,
+                        optimizer=optimizer,
+                        config=config,
+                        best_exact_key=best_exact_key,
+                        best_val_loss=best_val_loss,
+                        val_exact_ema=val_exact_ema,
+                        elapsed_sec=cur_elapsed,
+                        sample_gen=sample_gen,
+                    )
 
                 all_records.append(record)
                 with history_path.open("a", encoding="utf-8") as handle:
@@ -597,15 +702,18 @@ def train_model(
             (out / "run_summary.json").write_text(
                 json.dumps(summary, indent=2) + "\n", encoding="utf-8"
             )
-            torch.save(
-                {
-                    "epoch": config.train.epochs,
-                    "step": step,
-                    "model_state": _clean_state_dict(raw_model),
-                    "optimizer_state": optimizer.state_dict(),
-                    "config": asdict(config),
-                },
+            _save_last_checkpoint(
                 out / "last.pt",
+                epoch=max(config.train.epochs, start_epoch - 1),
+                step=step,
+                raw_model=raw_model,
+                optimizer=optimizer,
+                config=config,
+                best_exact_key=best_exact_key,
+                best_val_loss=best_val_loss,
+                val_exact_ema=val_exact_ema,
+                elapsed_sec=prior_elapsed + (time.perf_counter() - run_start),
+                sample_gen=sample_gen,
             )
     finally:
         if is_ddp and dist.is_initialized():

@@ -286,3 +286,113 @@ def test_wrong_rule_control_pairs_distinct_rule_when_batch_size_is_one(tmp_path)
     )
     assert metrics["adapted_exact_grid"] == 1.0
     assert metrics["wrong_rule_exact_grid"] == 0.0
+
+
+def test_inv_sqrt_schedule_is_horizon_independent():
+    """Verify inv_sqrt LR depends only on global step, not total_steps horizon."""
+    from ce_metanca.trainer import compute_learning_rate
+
+    lr_short = compute_learning_rate(
+        1000,
+        total_steps=2000,
+        warmup_steps=200,
+        peak_lr=1e-3,
+        min_lr=1e-4,
+        schedule="inv_sqrt",
+        decay_steps=800,
+    )
+    lr_long = compute_learning_rate(
+        1000,
+        total_steps=50000,
+        warmup_steps=200,
+        peak_lr=1e-3,
+        min_lr=1e-4,
+        schedule="inv_sqrt",
+        decay_steps=800,
+    )
+    assert abs(lr_short - lr_long) < 1e-12
+
+
+def test_train_model_resume_continues_epochs_and_history_without_duplicates(tmp_path):
+    """Verify resuming from last.pt extends history.jsonl cleanly across sessions."""
+    data_dir = tmp_path / "tiny_resume"
+    data_dir.mkdir()
+    splits = {"train": ["r1"], "validation": ["r1"], "test": ["r1"]}
+    (data_dir / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+    rdir = data_dir / "rules" / "r1"
+    rdir.mkdir(parents=True)
+    inp = np.zeros((4, 2, 2), dtype=np.int64)
+    out = np.ones((4, 2, 2), dtype=np.int64)
+    np.savez(rdir / "examples.npz", inputs=inp, outputs=out)
+
+    base_model = ModelConfig(
+        num_colors=3,
+        rule_grid_size=2,
+        rule_channels=4,
+        meta_hidden_channels=2,
+        meta_steps=1,
+        meta_mlp_hidden=8,
+        support_steps=1,
+        active_channels=4,
+        active_steps=1,
+        active_mlp_hidden=8,
+        energy_rank=2,
+        local_edge_hidden=8,
+        adaptation_rounds=1,
+        jitter_max_rounds=1,
+    )
+    base_solver = SolverConfig(
+        relax_steps=1, gibbs_chains=1, gibbs_moves=2, greedy_sweeps=0
+    )
+    dataset = load_rule_dataset(data_dir, num_colors=3)
+    out_dir = tmp_path / "run_resume"
+
+    cfg_part1 = ProjectConfig(
+        model=base_model,
+        solver=base_solver,
+        train=TrainConfig(
+            support_shots=1,
+            queries_per_episode=1,
+            batch_size=2,
+            epochs=2,
+            lr_schedule="inv_sqrt",
+            lr_decay_steps=100,
+            warmup_steps=1,
+            eval_every=2,
+            use_amp=False,
+            seed=5,
+        ),
+    )
+    train_model(dataset, cfg_part1, out_dir, device=torch.device("cpu"))
+    last_ckpt = out_dir / "last.pt"
+    assert last_ckpt.is_file()
+
+    cfg_part2 = ProjectConfig(
+        model=base_model,
+        solver=base_solver,
+        train=TrainConfig(
+            support_shots=1,
+            queries_per_episode=1,
+            batch_size=2,
+            epochs=4,
+            lr_schedule="inv_sqrt",
+            lr_decay_steps=100,
+            warmup_steps=1,
+            eval_every=2,
+            use_amp=False,
+            seed=5,
+        ),
+    )
+    train_model(
+        dataset,
+        cfg_part2,
+        out_dir,
+        device=torch.device("cpu"),
+        resume_from=last_ckpt,
+    )
+    lines = (out_dir / "history.jsonl").read_text(encoding="utf-8").splitlines()
+    logged_epochs = [json.loads(line)["epoch"] for line in lines]
+    assert logged_epochs == [1, 2, 3, 4]
+    saved_last = torch.load(last_ckpt, map_location="cpu", weights_only=True)
+    assert saved_last["epoch"] == 4
+    assert saved_last["step"] == 4

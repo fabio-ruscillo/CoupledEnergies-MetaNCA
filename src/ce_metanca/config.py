@@ -112,6 +112,8 @@ class TrainConfig:
     epochs: int = 200
     lr: float = 2e-3
     min_lr: float = 1e-4
+    lr_schedule: str = "cosine"
+    lr_decay_steps: int = 8000
     warmup_steps: int = 500
     weight_decay: float = 5e-4
     grad_clip: float = 1.0
@@ -140,6 +142,10 @@ class TrainConfig:
             raise ValueError("warmup_steps and seed must be nonnegative.")
         if self.lr <= 0.0 or self.min_lr < 0.0 or self.min_lr > self.lr:
             raise ValueError("Require 0 <= min_lr <= lr and lr > 0.")
+        if self.lr_schedule not in ("cosine", "inv_sqrt"):
+            raise ValueError("lr_schedule must be 'cosine' or 'inv_sqrt'.")
+        if self.lr_decay_steps < 1:
+            raise ValueError("lr_decay_steps must be at least 1.")
         if self.weight_decay < 0.0 or self.grad_clip <= 0.0:
             raise ValueError("weight_decay must be >= 0 and grad_clip > 0.")
         if not (0.0 <= self.bridge_weight <= 1.0):
