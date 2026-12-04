@@ -108,6 +108,7 @@ class TrainConfig:
     bridge_weight: float = 0.35
     bridge_min_rate: float = 0.25
     bridge_max_rate: float = 1.0
+    changed_pixel_weight: float = 1.0
     energy_reg: float = 1e-4
     support_loss_weight: float = 0.0
     eval_every: int = 10
@@ -132,6 +133,11 @@ class TrainConfig:
             raise ValueError("Require 0 <= bridge_min_rate <= bridge_max_rate <= 1.")
         if self.energy_reg < 0.0 or self.support_loss_weight < 0.0:
             raise ValueError("Regularization weights must be nonnegative.")
+        if (
+            not isfinite(self.changed_pixel_weight)
+            or self.changed_pixel_weight <= 0.0
+        ):
+            raise ValueError("changed_pixel_weight must be positive and finite.")
         if self.max_val_episodes is not None and self.max_val_episodes < 1:
             raise ValueError("max_val_episodes must be None or at least 1.")
 

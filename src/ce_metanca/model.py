@@ -259,6 +259,7 @@ class CEMetaNCA(nn.Module):
                 bridge_weight=train_cfg.bridge_weight,
                 bridge_min_rate=train_cfg.bridge_min_rate,
                 bridge_max_rate=train_cfg.bridge_max_rate,
+                changed_pixel_weight=train_cfg.changed_pixel_weight,
                 energy_reg=train_cfg.energy_reg,
                 generator=generator,
             )

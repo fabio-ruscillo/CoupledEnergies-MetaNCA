@@ -255,7 +255,9 @@ def free_energy(potentials: EnergyPotentials, beliefs: Tensor, beta: float) -> T
     return compute_energy(potentials, beliefs) + neg_entropy
 
 
-def fixed_margin_cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
+def fixed_margin_cross_entropy(
+    logits: Tensor, targets: Tensor, *, weights: Tensor | None = None
+) -> Tensor:
     """Compute CE via softplus(-margin) to eliminate Softmax Collapse & Slingshot.
 
     Follows Barron et al. (2026): excluding the target class from logsumexp keeps
@@ -270,7 +272,11 @@ def fixed_margin_cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
     is_target = F.one_hot(flat_targets, flat_logits.shape[-1]).bool()
     others = torch.where(is_target, -torch.inf, flat_logits - target_logits)
     margin = -torch.logsumexp(others, dim=-1)
-    return F.softplus(-margin).mean()
+    per_site = F.softplus(-margin)
+    if weights is None:
+        return per_site.mean()
+    flat_w = weights.reshape(-1).to(work_dtype)
+    return (per_site * flat_w).sum() / flat_w.sum().clamp_min(1e-12)
 
 
 def funnel_pseudolikelihood_loss(
@@ -281,6 +287,7 @@ def funnel_pseudolikelihood_loss(
     bridge_weight: float = 0.35,
     bridge_min_rate: float = 0.25,
     bridge_max_rate: float = 1.0,
+    changed_pixel_weight: float = 1.0,
     energy_reg: float = 1e-4,
     generator: torch.Generator | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
@@ -288,8 +295,19 @@ def funnel_pseudolikelihood_loss(
     flat_input = input_grids.long().flatten(1)
     flat_target = target_grids.long().flatten(1)
 
+    pixel_weights: Tensor | None = None
+    if changed_pixel_weight != 1.0:
+        # Upweight edited cells so copy-heavy grids do not dominate gradients.
+        pixel_weights = torch.where(
+            flat_target != flat_input,
+            potentials.unary.new_full(flat_target.shape, changed_pixel_weight),
+            potentials.unary.new_ones(flat_target.shape),
+        )
+
     clean_fields = compute_fields(potentials, flat_target)
-    clean_loss = fixed_margin_cross_entropy(-clean_fields, flat_target)
+    clean_loss = fixed_margin_cross_entropy(
+        -clean_fields, flat_target, weights=pixel_weights
+    )
 
     if bridge_weight > 0.0:
         batch, sites = flat_input.shape
@@ -301,7 +319,9 @@ def funnel_pseudolikelihood_loss(
         ).bool()
         bridge_state = torch.where(keep_input, flat_input, flat_target)
         bridge_fields = compute_fields(potentials, bridge_state)
-        bridge_loss = fixed_margin_cross_entropy(-bridge_fields, flat_target)
+        bridge_loss = fixed_margin_cross_entropy(
+            -bridge_fields, flat_target, weights=pixel_weights
+        )
     else:
         bridge_loss = clean_loss.new_zeros(())
 

@@ -42,6 +42,12 @@ def test_train_config_rejects_min_lr_above_peak_lr():
         TrainConfig(lr=1e-3, min_lr=2e-3)
 
 
+def test_train_config_rejects_nonpositive_changed_pixel_weight():
+    """Verify changed_pixel_weight must be strictly positive."""
+    with pytest.raises(ValueError, match="changed_pixel_weight"):
+        TrainConfig(changed_pixel_weight=0.0)
+
+
 def test_config_json_roundtrip(tmp_path):
     """Verify saving and loading a ProjectConfig preserves every user parameter."""
     original = ProjectConfig(

@@ -42,3 +42,29 @@ def test_funnel_pl_loss_matches_clean_loss_when_bridge_weight_is_zero():
     )
     torch.testing.assert_close(loss, stats["clean_pl"])
     assert stats["bridge_pl"].item() == 0.0
+
+
+def test_changed_pixel_weight_increases_loss_contribution_of_edited_cells():
+    """Verify changed_pixel_weight > 1 upweights edited pixels relative to copies."""
+    unary = torch.zeros(1, 2, 3)
+    # Site 0 is unchanged (0->0) and already right; site 1 is edited (0->1) and wrong.
+    unary[0, 0, 0] = -4.0
+    unary[0, 1, 0] = -4.0
+    pot = EnergyPotentials(
+        unary=unary,
+        edge_right=torch.zeros(1, 1, 1, 3, 3),
+        edge_down=torch.zeros(1, 0, 2, 3, 3),
+        p=torch.zeros(1, 2, 3, 2),
+        q=torch.zeros(1, 2, 3, 2),
+        height=1,
+        width=2,
+    )
+    inp = torch.tensor([[[0, 0]]], dtype=torch.long)
+    targ = torch.tensor([[[0, 1]]], dtype=torch.long)
+    uniform_loss, _ = funnel_pseudolikelihood_loss(
+        pot, inp, targ, bridge_weight=0.0, changed_pixel_weight=1.0, energy_reg=0.0
+    )
+    weighted_loss, _ = funnel_pseudolikelihood_loss(
+        pot, inp, targ, bridge_weight=0.0, changed_pixel_weight=3.0, energy_reg=0.0
+    )
+    assert weighted_loss.item() > uniform_loss.item()
