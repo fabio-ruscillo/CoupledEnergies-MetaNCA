@@ -39,6 +39,7 @@ def summarize_history(records: list[dict]) -> dict[str, float | int | None]:
     return {
         "epochs_logged": len(records),
         "final_train_loss": float(last["train_loss"]),
+        "final_train_pl_exact": float(last.get("train_pl_exact", 0.0)),
         "final_grad_norm": float(last.get("train_grad_norm", 0.0)),
         "final_rule_rms": float(last.get("train_rule_rms", 0.0)),
         "final_eta_drop": eta_drop,
@@ -48,6 +49,16 @@ def summarize_history(records: list[dict]) -> dict[str, float | int | None]:
         "total_eval_sec": sum(eval_secs),
         "peak_mem_mb": max(float(r.get("peak_mem_mb", 0.0)) for r in records),
         "best_epoch": int(best["epoch"]) if best else None,
+        "best_val_loss": (
+            float(best.get("val_loss", best.get("eval_loss")))
+            if best and ("val_loss" in best or "eval_loss" in best)
+            else None
+        ),
+        "best_train_exact_grid": (
+            float(best["train_exact_grid"])
+            if best and "train_exact_grid" in best
+            else None
+        ),
         "best_adapted_exact_grid": (
             float(best["adapted_exact_grid"]) if best else None
         ),
@@ -157,6 +168,12 @@ def prepare_plot_data(records: list[dict]) -> dict[str, list[float]]:
         "eta_final": [float(r.get("train_eta_final", 0.0)) for r in records],
         "train_sec": [float(r.get("train_sec", 0.0)) for r in records],
         "val_epochs": [float(r["epoch"]) for r in val_records],
+        "val_loss": [
+            float(r.get("val_loss", r.get("eval_loss", 0.0))) for r in val_records
+        ],
+        "train_exact_pct": [
+            100.0 * float(r.get("train_exact_grid", 0.0)) for r in val_records
+        ],
         "adapted_pct": [100.0 * float(r["adapted_exact_grid"]) for r in val_records],
         "empty_pct": [
             100.0 * float(r.get("empty_exact_grid", 0.0)) for r in val_records

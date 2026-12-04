@@ -308,6 +308,7 @@ def funnel_pseudolikelihood_loss(
     clean_loss = fixed_margin_cross_entropy(
         -clean_fields, flat_target, weights=pixel_weights
     )
+    pl_exact = (clean_fields.argmin(dim=-1) == flat_target).all(dim=-1).float().mean()
 
     if bridge_weight > 0.0:
         batch, sites = flat_input.shape
@@ -344,5 +345,6 @@ def funnel_pseudolikelihood_loss(
         "clean_pl": clean_loss.detach(),
         "bridge_pl": bridge_loss.detach(),
         "energy_reg": reg.detach(),
+        "pl_exact": pl_exact.detach(),
     }
     return total, stats

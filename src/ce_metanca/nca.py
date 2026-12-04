@@ -1,4 +1,4 @@
-"""Cellular automata primitives: perception, Meta-NCA writer, and Active-NCA reader."""
+"""Cellular automata primitives: pure 3x3 perception, Meta-NCA, and Active-NCA."""
 
 import math
 
@@ -9,8 +9,19 @@ from torch.nn import functional as F
 from .geometry import coordinate_features, rule_coordinates
 
 
+def _build_base_kernels() -> Tensor:
+    """Return fixed [4, 1, 3, 3] identity, Sobel-x, Sobel-y, and Laplacian stencils."""
+    identity = torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
+    sobel_x = (
+        torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) / 8.0
+    )
+    sobel_y = sobel_x.T.clone()
+    laplacian = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
+    return torch.stack((identity, sobel_x, sobel_y, laplacian), dim=0).unsqueeze(1)
+
+
 class CellPerception(nn.Module):
-    """Apply fixed differential stencils per channel via direct slice arithmetic."""
+    """Apply fixed 3x3 differential stencils per channel (GPU conv, CPU slices)."""
 
     def __init__(
         self,
@@ -24,12 +35,41 @@ class CellPerception(nn.Module):
         self.circular = circular
         self.include_dilated_laplacian = include_dilated_laplacian
 
+        base = _build_base_kernels()
+        self.register_buffer("weight", base, persistent=False)
+        if include_dilated_laplacian:
+            self.register_buffer("dilated_lap_weight", base[3:4], persistent=False)
+
     @property
     def num_filters(self) -> int:
         return 5 if self.include_dilated_laplacian else 4
 
+    def _forward_cuda(self, state: Tensor) -> Tensor:
+        batch, channels, height, width = state.shape
+        flat = state.reshape(batch * channels, 1, height, width)
+        weight = self.weight.to(state.dtype)
+        if self.circular:
+            local = F.conv2d(F.pad(flat, (1, 1, 1, 1), mode="circular"), weight)
+        else:
+            local = F.conv2d(flat, weight, padding=1)
+        grouped = local.view(batch, channels * 4, height, width)
+        if not self.include_dilated_laplacian:
+            return grouped
+
+        lap_w = self.dilated_lap_weight.to(state.dtype)
+        if self.circular:
+            lap_d2 = F.conv2d(
+                F.pad(flat, (2, 2, 2, 2), mode="circular"), lap_w, dilation=2
+            )
+        else:
+            lap_d2 = F.conv2d(flat, lap_w, padding=2, dilation=2)
+        return torch.cat((grouped, lap_d2.view(batch, channels, height, width)), dim=1)
+
     def forward(self, state: Tensor) -> Tensor:
         """Return [B, num_filters * C, H, W] perceived neighborhood features."""
+        if state.is_cuda:
+            return self._forward_cuda(state)
+
         pad_mode = "circular" if self.circular else "constant"
         p = F.pad(state, (1, 1, 1, 1), mode=pad_mode)
         tl, tc, tr = p[:, :, :-2, :-2], p[:, :, :-2, 1:-1], p[:, :, :-2, 2:]
@@ -39,12 +79,10 @@ class CellPerception(nn.Module):
         sobel_x = ((tr - tl) + 2.0 * (mr - ml) + (br - bl)) * 0.125
         sobel_y = ((bl - tl) + 2.0 * (bc - tc) + (br - tr)) * 0.125
         lap = (tc + bc + ml + mr) - 4.0 * state
-        # Group [identity, sobel_x, sobel_y, laplacian] contiguously per channel.
         grouped = torch.stack((state, sobel_x, sobel_y, lap), dim=2).flatten(1, 2)
         if not self.include_dilated_laplacian:
             return grouped
 
-        # Dilated Laplacian (d=2) halves signal traversal time across ARC grids.
         p2 = F.pad(state, (2, 2, 2, 2), mode=pad_mode)
         lap_d2 = (
             p2[:, :, :-4, 2:-2]
@@ -105,7 +143,7 @@ def apply_stochastic_mask(
 
 
 class SupportResidualEncoder(nn.Module):
-    """Map support pairs and energy residuals into error-gated rule stimuli."""
+    """Propagate support pairs + residuals via local 3x3 NCA steps into rule stimuli."""
 
     def __init__(
         self,
@@ -114,19 +152,33 @@ class SupportResidualEncoder(nn.Module):
         meta_channels: int,
         rule_grid_size: int,
         d_model: int = 32,
+        support_steps: int = 6,
+        hidden_dim: int = 64,
+        firing_rate: float = 0.5,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
         self.rule_channels = rule_channels
         self.rule_grid_size = rule_grid_size
+        self.support_steps = support_steps
+        self.firing_rate = firing_rate
 
         in_channels = 5 * num_colors + 3
         self.stem = nn.Conv2d(in_channels, d_model, kernel_size=3, padding=1)
+        # Local 3x3 NCA steps let support cells correlate distant edits locally in time.
+        self.perception = CellPerception(
+            d_model, circular=False, include_dilated_laplacian=False
+        )
+        self.update = CellularUpdateBlock(
+            self.perception.num_filters * d_model,
+            hidden_dim,
+            d_model,
+            init_scale=0.0,
+        )
         self.pos_proj = nn.Linear(3, d_model)
         self.cell_query = nn.Linear(rule_channels + meta_channels + 2, rule_channels)
         self.key_proj = nn.Linear(d_model, rule_channels)
         self.val_proj = nn.Linear(d_model, rule_channels)
-        # Cache fixed rule lattice coordinates once to avoid per-round reallocation.
         self.register_buffer(
             "rule_coords", rule_coordinates(rule_grid_size), persistent=False
         )
@@ -138,6 +190,8 @@ class SupportResidualEncoder(nn.Module):
         support_targets: Tensor,
         e_pl: Tensor,
         e_init: Tensor,
+        *,
+        generator: torch.Generator | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Encode [B, s, H, W] supports + residuals into [B, C_rule, G, G] stimulus."""
         batch, shots, height, width = support_inputs.shape
@@ -151,12 +205,18 @@ class SupportResidualEncoder(nn.Module):
         )
         coords_hw = coords.permute(1, 2, 0).expand(batch, shots, height, width, 3)
 
-        # Concatenate grids and analytical residuals to locate both edits and failures.
         packed = torch.cat(
             (x_oh, y_oh, diff, e_pl.to(dtype), e_init.to(dtype), coords_hw), dim=-1
         )
         packed = packed.reshape(batch * shots, height, width, -1).permute(0, 3, 1, 2)
-        tokens = F.relu(self.stem(packed)).flatten(2).transpose(1, 2)
+        state = F.relu(self.stem(packed))
+        for _ in range(self.support_steps):
+            delta = self.update(self.perception(state))
+            state = state + apply_stochastic_mask(
+                delta, self.firing_rate, training=self.training, generator=generator
+            )
+
+        tokens = state.flatten(2).transpose(1, 2)
         coord_tokens = coords.flatten(1).transpose(0, 1).unsqueeze(0)
         tokens = tokens + self.pos_proj(coord_tokens)
 
@@ -199,7 +259,7 @@ class MetaRuleNCA(nn.Module):
         rule_channels: int = 24,
         meta_channels: int = 16,
         grid_size: int = 6,
-        steps: int = 4,
+        steps: int = 6,
         hidden_dim: int = 128,
         firing_rate: float = 0.5,
     ) -> None:
@@ -322,9 +382,10 @@ class ActiveGridNCA(nn.Module):
         active_channels: int = 32,
         rule_channels: int = 24,
         rule_grid_size: int = 6,
-        steps: int = 8,
+        steps: int = 12,
         hidden_dim: int = 64,
         firing_rate: float = 0.5,
+        use_dilated_laplacian: bool = False,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -342,9 +403,11 @@ class ActiveGridNCA(nn.Module):
             rule_grid_size=rule_grid_size,
             num_heads=2,
         )
-        # Zero padding preserves real ARC grid borders instead of wrapping objects.
+        # Zero padding preserves real ARC grid borders; 3x3 locality is default.
         self.perception = CellPerception(
-            active_channels, circular=False, include_dilated_laplacian=True
+            active_channels,
+            circular=False,
+            include_dilated_laplacian=use_dilated_laplacian,
         )
         perc_channels = (
             self.perception.num_filters * active_channels + sensory_channels

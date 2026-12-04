@@ -124,6 +124,8 @@ def test_end_to_end_train_eval_and_timings_logged(tmp_path):
     assert records[0]["episodes_per_sec"] > 0.0
     assert records[0]["eval_sec"] > 0.0
     assert records[0]["solve_ms_per_query"] > 0.0
+    assert records[0]["val_loss"] > 0.0
+    assert "train_exact_grid" in records[0]
 
     summary = summarize_history(records)
     assert summary["epochs_logged"] == 2
@@ -238,11 +240,12 @@ def test_wrong_rule_control_pairs_distinct_rule_when_batch_size_is_one(tmp_path)
         model=ModelConfig(
             num_colors=3,
             rule_grid_size=2,
-            rule_channels=4,
-            meta_hidden_channels=2,
+            rule_channels=8,
+            meta_hidden_channels=4,
             meta_steps=1,
             meta_mlp_hidden=16,
-            active_channels=4,
+            support_steps=1,
+            active_channels=8,
             active_steps=1,
             active_mlp_hidden=16,
             energy_rank=2,
@@ -258,11 +261,11 @@ def test_wrong_rule_control_pairs_distinct_rule_when_batch_size_is_one(tmp_path)
             support_shots=1,
             queries_per_episode=1,
             batch_size=4,
-            epochs=40,
+            epochs=50,
             lr=1e-2,
             min_lr=1e-3,
             warmup_steps=0,
-            eval_every=40,
+            eval_every=50,
             seed=2,
         ),
     )

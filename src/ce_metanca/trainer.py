@@ -22,6 +22,7 @@ from .diagnostics import (
     peak_memory_mb,
     timed_section,
 )
+from .energy import funnel_pseudolikelihood_loss
 from .model import CEMetaNCA
 from .solver import solve_batch
 
@@ -132,6 +133,10 @@ def evaluate_split(
     adapted_details: dict[str, dict[str, list[float]]] = {k: {} for k in detail_keys}
     solver_attempts: list[float] = []
     solver_stops: list[float] = []
+    eval_losses: list[float] = []
+    eval_clean_pls: list[float] = []
+    eval_bridge_pls: list[float] = []
+    loss_gen = torch.Generator(device=device).manual_seed(seed + 999)
 
     seen_episodes = 0
     adapted_episodes_timed = 0
@@ -179,6 +184,7 @@ def evaluate_split(
 
             _, num_queries, height, width = qx.shape
             flat_qx = qx.reshape(take * num_queries, height, width)
+            flat_qy = qy.reshape(take * num_queries, height, width)
 
             for cond in conditions:
                 rep_rule = (
@@ -190,6 +196,17 @@ def evaluate_split(
                 if cond == "adapted":
                     with timed_section(device) as solve_timer:
                         potentials = model.encode_query_energy(flat_qx, rep_rule)
+                        b_loss, b_stats = funnel_pseudolikelihood_loss(
+                            potentials,
+                            flat_qx,
+                            flat_qy,
+                            bridge_weight=config.train.bridge_weight,
+                            bridge_min_rate=config.train.bridge_min_rate,
+                            bridge_max_rate=config.train.bridge_max_rate,
+                            changed_pixel_weight=config.train.changed_pixel_weight,
+                            energy_reg=config.train.energy_reg,
+                            generator=loss_gen,
+                        )
                         res = solve_batch(
                             potentials,
                             flat_qx,
@@ -198,6 +215,9 @@ def evaluate_split(
                         )
                     solve_seconds += solve_timer.seconds
                     adapted_queries_timed += take * num_queries
+                    eval_losses.append(float(b_loss.item()))
+                    eval_clean_pls.append(float(b_stats["clean_pl"].item()))
+                    eval_bridge_pls.append(float(b_stats["bridge_pl"].item()))
                     solver_attempts.append(float(res.attempts.float().mean().item()))
                     solver_stops.append(float(res.stopped.float().mean().item()))
                 else:
@@ -236,6 +256,15 @@ def evaluate_split(
     for key in detail_keys:
         summary[f"adapted_{key}"] = _macro_mean(adapted_details[key])
 
+    summary["eval_loss"] = (
+        sum(eval_losses) / len(eval_losses) if eval_losses else 0.0
+    )
+    summary["eval_clean_pl"] = (
+        sum(eval_clean_pls) / len(eval_clean_pls) if eval_clean_pls else 0.0
+    )
+    summary["eval_bridge_pl"] = (
+        sum(eval_bridge_pls) / len(eval_bridge_pls) if eval_bridge_pls else 0.0
+    )
     summary["solver_mean_attempts"] = (
         sum(solver_attempts) / len(solver_attempts) if solver_attempts else 0.0
     )
@@ -435,6 +464,7 @@ def train_model(
                     "train_clean_pl": means.get("clean_pl", 0.0),
                     "train_bridge_pl": means.get("bridge_pl", 0.0),
                     "train_energy_reg": means.get("energy_reg", 0.0),
+                    "train_pl_exact": means.get("pl_exact", 0.0),
                     "train_support_pl": means.get("support_pl", 0.0),
                     "train_eta_first": means.get("eta_first", 0.0),
                     "train_eta_final": means.get("eta_final", 0.0),
@@ -453,6 +483,19 @@ def train_model(
                         if max_eval_episodes is not None
                         else config.train.max_val_episodes
                     )
+                    train_probe_cap = (
+                        min(64, eval_cap) if eval_cap is not None else 64
+                    )
+                    train_probe = evaluate_split(
+                        raw_model,
+                        dataset,
+                        "train",
+                        config,
+                        device=device,
+                        seed=config.train.seed + 3000 + epoch,
+                        max_episodes=train_probe_cap,
+                        include_causal_controls=False,
+                    )
                     val_metrics = evaluate_split(
                         raw_model,
                         dataset,
@@ -463,7 +506,17 @@ def train_model(
                         max_episodes=eval_cap,
                         include_causal_controls=True,
                     )
+                    record["train_exact_grid"] = train_probe["adapted_exact_grid"]
+                    record["train_changed_accuracy"] = train_probe[
+                        "adapted_changed_accuracy"
+                    ]
+                    record["val_loss"] = val_metrics["eval_loss"]
+                    record["val_clean_pl"] = val_metrics["eval_clean_pl"]
+                    record["val_bridge_pl"] = val_metrics["eval_bridge_pl"]
                     record.update(val_metrics)
+                    record["eval_sec"] = (
+                        val_metrics["eval_sec"] + train_probe["eval_sec"]
+                    )
                     record["elapsed_sec"] = time.perf_counter() - run_start
                     if val_metrics["adapted_exact_grid"] >= best_val_exact:
                         best_val_exact = val_metrics["adapted_exact_grid"]

@@ -14,11 +14,13 @@ class ModelConfig:
     rule_grid_size: int = 6
     rule_channels: int = 24
     meta_hidden_channels: int = 16
-    meta_steps: int = 4
+    meta_steps: int = 6
     meta_mlp_hidden: int = 128
+    support_steps: int = 6
     active_channels: int = 32
-    active_steps: int = 8
+    active_steps: int = 12
     active_mlp_hidden: int = 64
+    use_dilated_laplacian: bool = False
     energy_rank: int = 8
     local_edge_hidden: int = 64
     copy_bias_init: float = 1.0
@@ -46,6 +48,8 @@ class ModelConfig:
                 raise ValueError(f"{name} must be at least 1.")
         if self.num_colors < 2:
             raise ValueError("num_colors must be at least 2 (background + color).")
+        if self.support_steps < 0:
+            raise ValueError("support_steps must be nonnegative.")
         if self.active_channels % 2 != 0:
             raise ValueError("active_channels must be even for 2-head attention.")
         if self.jitter_max_rounds < self.adaptation_rounds:

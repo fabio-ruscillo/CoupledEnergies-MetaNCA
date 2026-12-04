@@ -42,6 +42,8 @@ def test_format_epoch_line_includes_live_metrics_and_validation_row():
         "episodes_per_sec": 120.0,
         "train_sec": 0.5,
         "elapsed_sec": 2.5,
+        "train_exact_grid": 0.65,
+        "val_loss": 1.35,
         "adapted_exact_grid": 0.40,
         "empty_exact_grid": 0.10,
         "wrong_rule_exact_grid": 0.05,
@@ -51,7 +53,8 @@ def test_format_epoch_line_includes_live_metrics_and_validation_row():
     text = format_epoch_line(record, total_epochs=10)
     assert "[ep 05/10]" in text
     assert "120.0 ep/s" in text
-    assert "adapt=40.0%" in text
+    assert "val_loss=1.3500" in text
+    assert "train=65.0% val=40.0%" in text
 
 
 def test_analyze_batch_and_csv_export_aggregate_multiple_runs(tmp_path):

@@ -48,6 +48,7 @@ class CEMetaNCA(nn.Module):
             steps=config.active_steps,
             hidden_dim=config.active_mlp_hidden,
             firing_rate=config.firing_rate,
+            use_dilated_laplacian=config.use_dilated_laplacian,
         )
         self.energy_heads = HybridEnergyHeads(
             active_channels=config.active_channels,
@@ -62,6 +63,9 @@ class CEMetaNCA(nn.Module):
             meta_channels=config.meta_hidden_channels,
             rule_grid_size=config.rule_grid_size,
             d_model=config.active_channels,
+            support_steps=config.support_steps,
+            hidden_dim=config.active_mlp_hidden,
+            firing_rate=config.firing_rate,
         )
         self.meta_nca = MetaRuleNCA(
             rule_channels=config.rule_channels,
@@ -158,7 +162,12 @@ class CEMetaNCA(nn.Module):
                 support_inputs, support_targets, current_program, generator=generator
             )
             stimulus, eta = self.support_encoder(
-                rule_state, support_inputs, support_targets, e_pl, e_init
+                rule_state,
+                support_inputs,
+                support_targets,
+                e_pl,
+                e_init,
+                generator=generator,
             )
             rule_state = self.meta_nca(rule_state, stimulus, generator=generator)
             programs.append(rule_state[:, : self.config.rule_channels])
@@ -283,6 +292,7 @@ class CEMetaNCA(nn.Module):
             "clean_pl": last_stats["clean_pl"],
             "bridge_pl": last_stats["bridge_pl"],
             "energy_reg": last_stats["energy_reg"],
+            "pl_exact": last_stats["pl_exact"],
             "support_pl": supp_loss.detach(),
             "eta_first": trace.error_gates[0].mean(),
             "eta_final": trace.error_gates[-1].mean(),
