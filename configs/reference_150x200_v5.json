@@ -37,7 +37,7 @@
     "queries_per_episode": 3,
     "batch_size": 32,
     "epochs": 180,
-    "lr": 0.002,
+    "lr": 0.0015,
     "min_lr": 0.00015,
     "warmup_steps": 250,
     "weight_decay": 0.005,

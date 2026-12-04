@@ -133,7 +133,9 @@ class HybridEnergyHeads(nn.Module):
                 width,
             )
 
-            pq = self.global_pq(h_work).view(
+            # Intensive 1/sqrt(N*r) scaling keeps all-to-all global fields O(1)/site.
+            pq_scale = max(1, height * width * self.energy_rank) ** 0.5
+            pq = (self.global_pq(h_work) / pq_scale).view(
                 batch, height * width, self.num_colors, 2, self.energy_rank
             )
             p = pq[..., 0, :]

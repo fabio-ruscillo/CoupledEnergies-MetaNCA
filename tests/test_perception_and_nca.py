@@ -110,3 +110,25 @@ def test_meta_and_active_nca_output_shapes_and_gradients():
     assert h.shape == (2, 9, 8)
     h.sum().backward()
     assert meta.update.fc1.weight.grad.abs().sum().item() > 0.0
+
+
+def test_pre_rmsnorm_prevents_exponential_blowup_under_large_weights():
+    """Verify deep NCA recurrences stay linearly bounded even with 10x weights."""
+    torch.manual_seed(7)
+    meta = MetaRuleNCA(
+        rule_channels=4,
+        meta_channels=2,
+        grid_size=4,
+        steps=12,
+        hidden_dim=16,
+        firing_rate=1.0,
+    )
+    with torch.no_grad():
+        for p in meta.parameters():
+            p.mul_(10.0)
+    r0 = meta.initial_state(1, device=torch.device("cpu"), dtype=torch.float32)
+    stim = torch.randn(1, 4, 4, 4) * 5.0
+    out = meta(r0, stim)
+    # 12 steps with per-step |delta| <= 1 cannot exceed magnitude 12.0.
+    assert out.abs().max().item() <= 12.0
+    assert torch.isfinite(out).all()

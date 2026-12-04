@@ -16,7 +16,9 @@ def _build_base_kernels() -> Tensor:
         torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) / 8.0
     )
     sobel_y = sobel_x.T.clone()
-    laplacian = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
+    laplacian = (
+        torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]]) * 0.25
+    )
     return torch.stack((identity, sobel_x, sobel_y, laplacian), dim=0).unsqueeze(1)
 
 
@@ -78,18 +80,21 @@ class CellPerception(nn.Module):
 
         sobel_x = ((tr - tl) + 2.0 * (mr - ml) + (br - bl)) * 0.125
         sobel_y = ((bl - tl) + 2.0 * (bc - tc) + (br - tr)) * 0.125
-        lap = (tc + bc + ml + mr) - 4.0 * state
+        lap = ((tc + bc + ml + mr) - 4.0 * state) * 0.25
         grouped = torch.stack((state, sobel_x, sobel_y, lap), dim=2).flatten(1, 2)
         if not self.include_dilated_laplacian:
             return grouped
 
         p2 = F.pad(state, (2, 2, 2, 2), mode=pad_mode)
         lap_d2 = (
-            p2[:, :, :-4, 2:-2]
-            + p2[:, :, 4:, 2:-2]
-            + p2[:, :, 2:-2, :-4]
-            + p2[:, :, 2:-2, 4:]
-        ) - 4.0 * state
+            (
+                p2[:, :, :-4, 2:-2]
+                + p2[:, :, 4:, 2:-2]
+                + p2[:, :, 2:-2, :-4]
+                + p2[:, :, 2:-2, 4:]
+            )
+            - 4.0 * state
+        ) * 0.25
         return torch.cat((grouped, lap_d2), dim=1)
 
 
@@ -118,14 +123,16 @@ class CellularUpdateBlock(nn.Module):
     def forward(
         self, perceived: Tensor, *, film: Tensor | None = None
     ) -> Tensor:
-        """Map perceived features [B, P, H, W] to residual deltas [B, C, H, W]."""
+        """Map perceived features [B, P, H, W] to bounded [-1, 1] residual deltas."""
         nhwc = perceived.permute(0, 2, 3, 1)
-        hidden = F.relu(self.fc1(nhwc))
+        # Contractive soft-RMS norm (1-Lipschitz near 0, unit-RMS bounded at infinity).
+        normed = nhwc * torch.rsqrt(1.0 + nhwc.square().mean(dim=-1, keepdim=True))
+        hidden = F.relu(self.fc1(normed))
         if film is not None:
-            # Bounded FiLM lets the rule gate filters without recurrent runaway.
             gamma, beta = film.permute(0, 2, 3, 1).chunk(2, dim=-1)
             hidden = (1.0 + torch.tanh(gamma)) * hidden + torch.tanh(beta)
-        return self.fc2(self.drop(hidden)).permute(0, 3, 1, 2)
+        raw_delta = self.fc2(self.drop(hidden))
+        return torch.tanh(raw_delta).permute(0, 3, 1, 2)
 
 
 def apply_stochastic_mask(
@@ -332,8 +339,7 @@ class MetaRuleNCA(nn.Module):
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )
-        # Smooth odd saturation preserves 0 at empty memory while preventing |S| blowup.
-        return 4.0 * torch.tanh(state / 4.0)
+        return state
 
 
 class RuleCrossReader(nn.Module):
@@ -468,8 +474,8 @@ class ActiveGridNCA(nn.Module):
         keys, values = self.cross_read.project_rule(rule_program)
 
         for _ in range(self.steps):
-            # Include rule message in delta and FiLM so rules route directional filters.
-            msg = self.cross_read.read_message(state, keys, values)
+            # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
+            msg = torch.tanh(self.cross_read.read_message(state, keys, values))
             film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
             perceived = torch.cat((self.perception(state + msg), sensory), dim=1)
             delta = msg + self.update(perceived, film=film)
@@ -477,6 +483,4 @@ class ActiveGridNCA(nn.Module):
                 delta, self.firing_rate, training=self.training, generator=generator
             )
 
-        # Smooth odd saturation bounds bilinear energy heads against recurrent spikes.
-        state = 8.0 * torch.tanh(state / 8.0)
         return state.flatten(2).transpose(1, 2)
