@@ -9,19 +9,8 @@ from torch.nn import functional as F
 from .geometry import coordinate_features, rule_coordinates
 
 
-def build_perception_kernels() -> Tensor:
-    """Return fixed [4, 1, 3, 3] identity, Sobel-x, Sobel-y, and Laplacian filters."""
-    identity = torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
-    sobel_x = (
-        torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) / 8.0
-    )
-    sobel_y = sobel_x.T.clone()
-    laplacian = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
-    return torch.stack((identity, sobel_x, sobel_y, laplacian), dim=0).unsqueeze(1)
-
-
 class CellPerception(nn.Module):
-    """Apply fixed differential filters depthwise to every channel of a 2D state."""
+    """Apply fixed differential stencils per channel via direct slice arithmetic."""
 
     def __init__(
         self,
@@ -35,42 +24,39 @@ class CellPerception(nn.Module):
         self.circular = circular
         self.include_dilated_laplacian = include_dilated_laplacian
 
-        base = build_perception_kernels()
-        # Store shared 1-channel kernels; folding C into batch uses fast groups=1 conv.
-        self.register_buffer("weight", base, persistent=False)
-        if include_dilated_laplacian:
-            self.register_buffer("dilated_lap_weight", base[3:4], persistent=False)
-
     @property
     def num_filters(self) -> int:
         return 5 if self.include_dilated_laplacian else 4
 
     def forward(self, state: Tensor) -> Tensor:
         """Return [B, num_filters * C, H, W] perceived neighborhood features."""
-        batch, channels, height, width = state.shape
-        flat = state.reshape(batch * channels, 1, height, width)
-        weight = self.weight.to(state.dtype)
-        if self.circular:
-            local = F.conv2d(F.pad(flat, (1, 1, 1, 1), mode="circular"), weight)
-        else:
-            local = F.conv2d(flat, weight, padding=1)
-        grouped = local.view(batch, channels * 4, height, width)
+        pad_mode = "circular" if self.circular else "constant"
+        p = F.pad(state, (1, 1, 1, 1), mode=pad_mode)
+        tl, tc, tr = p[:, :, :-2, :-2], p[:, :, :-2, 1:-1], p[:, :, :-2, 2:]
+        ml, mr = p[:, :, 1:-1, :-2], p[:, :, 1:-1, 2:]
+        bl, bc, br = p[:, :, 2:, :-2], p[:, :, 2:, 1:-1], p[:, :, 2:, 2:]
+
+        sobel_x = ((tr - tl) + 2.0 * (mr - ml) + (br - bl)) * 0.125
+        sobel_y = ((bl - tl) + 2.0 * (bc - tc) + (br - tr)) * 0.125
+        lap = (tc + bc + ml + mr) - 4.0 * state
+        # Group [identity, sobel_x, sobel_y, laplacian] contiguously per channel.
+        grouped = torch.stack((state, sobel_x, sobel_y, lap), dim=2).flatten(1, 2)
         if not self.include_dilated_laplacian:
             return grouped
 
         # Dilated Laplacian (d=2) halves signal traversal time across ARC grids.
-        lap_w = self.dilated_lap_weight.to(state.dtype)
-        if self.circular:
-            lap_d2 = F.conv2d(
-                F.pad(flat, (2, 2, 2, 2), mode="circular"), lap_w, dilation=2
-            )
-        else:
-            lap_d2 = F.conv2d(flat, lap_w, padding=2, dilation=2)
-        return torch.cat((grouped, lap_d2.view(batch, channels, height, width)), dim=1)
+        p2 = F.pad(state, (2, 2, 2, 2), mode=pad_mode)
+        lap_d2 = (
+            p2[:, :, :-4, 2:-2]
+            + p2[:, :, 4:, 2:-2]
+            + p2[:, :, 2:-2, :-4]
+            + p2[:, :, 2:-2, 4:]
+        ) - 4.0 * state
+        return torch.cat((grouped, lap_d2), dim=1)
 
 
 class CellularUpdateBlock(nn.Module):
-    """Pointwise 1x1 two-layer residual MLP shared across all cells."""
+    """Pointwise two-layer residual MLP shared across all cells via fast GEMMs."""
 
     def __init__(
         self,
@@ -81,8 +67,8 @@ class CellularUpdateBlock(nn.Module):
         init_scale: float = 0.0,
     ) -> None:
         super().__init__()
-        self.fc1 = nn.Conv2d(perc_channels, hidden_channels, kernel_size=1)
-        self.fc2 = nn.Conv2d(hidden_channels, out_channels, kernel_size=1, bias=False)
+        self.fc1 = nn.Linear(perc_channels, hidden_channels)
+        self.fc2 = nn.Linear(hidden_channels, out_channels, bias=False)
         if init_scale == 0.0:
             # Zero output weights preserve identity transitions at initialization.
             nn.init.zeros_(self.fc2.weight)
@@ -91,7 +77,8 @@ class CellularUpdateBlock(nn.Module):
 
     def forward(self, perceived: Tensor) -> Tensor:
         """Map perceived features [B, P, H, W] to residual state deltas [B, C, H, W]."""
-        return self.fc2(F.relu(self.fc1(perceived)))
+        nhwc = perceived.permute(0, 2, 3, 1)
+        return self.fc2(F.relu(self.fc1(nhwc))).permute(0, 3, 1, 2)
 
 
 def apply_stochastic_mask(

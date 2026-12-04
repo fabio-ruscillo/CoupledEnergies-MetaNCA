@@ -114,6 +114,7 @@ class TrainConfig:
     eval_every: int = 10
     max_val_episodes: int | None = None
     use_amp: bool = True
+    compile_model: bool = False
     seed: int = 1
 
     def __post_init__(self) -> None:

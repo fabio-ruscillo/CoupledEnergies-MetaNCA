@@ -47,6 +47,7 @@
     "eval_every": 20,
     "max_val_episodes": 100,
     "use_amp": false,
+    "compile_model": true,
     "seed": 1
   }
 }

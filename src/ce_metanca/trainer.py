@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import time
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -43,6 +44,14 @@ def compute_learning_rate(
 def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
     for group in optimizer.param_groups:
         group["lr"] = lr
+
+
+def _clean_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Strip torch.compile `_orig_mod` prefixes so checkpoints load anywhere."""
+    return {
+        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+        for k, v in model.state_dict().items()
+    }
 
 
 def _macro_mean(per_rule_scores: dict[str, list[float]]) -> float:
@@ -297,6 +306,13 @@ def train_model(
         print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
 
     raw_model = CEMetaNCA(config.model).to(device)
+    if config.train.compile_model and device.type == "cuda":
+        # Fuse recurrent stencil and linear NCA steps without DDP graph breaks.
+        compiled_active: Any = torch.compile(raw_model.active_nca)
+        compiled_meta: Any = torch.compile(raw_model.meta_nca)
+        raw_model.active_nca = compiled_active
+        raw_model.meta_nca = compiled_meta
+
     model: torch.nn.Module = (
         DistributedDataParallel(
             raw_model,
@@ -455,7 +471,7 @@ def train_model(
                             {
                                 "epoch": epoch,
                                 "step": step,
-                                "model_state": raw_model.state_dict(),
+                                "model_state": _clean_state_dict(raw_model),
                                 "config": asdict(config),
                                 "val_metrics": val_metrics,
                             },
@@ -483,7 +499,7 @@ def train_model(
                 {
                     "epoch": config.train.epochs,
                     "step": step,
-                    "model_state": raw_model.state_dict(),
+                    "model_state": _clean_state_dict(raw_model),
                     "optimizer_state": optimizer.state_dict(),
                     "config": asdict(config),
                 },
