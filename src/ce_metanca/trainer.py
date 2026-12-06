@@ -426,9 +426,13 @@ def train_model(
             print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
     if config.train.compile_model and device.type == "cuda":
         # Fuse recurrent stencil and linear NCA steps without DDP graph breaks.
-        compiled_active: Any = torch.compile(raw_model.active_nca)
+        compiled_active_colors: Any = torch.compile(
+            raw_model.active_nca.forward_with_colors
+        )
+        compiled_support: Any = torch.compile(raw_model.support_encoder)
         compiled_meta: Any = torch.compile(raw_model.meta_nca)
-        raw_model.active_nca = compiled_active
+        raw_model.active_nca.forward_with_colors = compiled_active_colors
+        raw_model.support_encoder = compiled_support
         raw_model.meta_nca = compiled_meta
 
     model: torch.nn.Module = (
