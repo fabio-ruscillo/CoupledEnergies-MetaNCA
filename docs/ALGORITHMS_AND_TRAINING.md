@@ -30,7 +30,8 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `support_steps` | `0` | Pure-local `3x3` NCA spatial reasoning steps in `SupportResidualEncoder` |
 | `meta_mlp_hidden` | `128` | Hidden width of the Meta-NCA `1x1` MLP |
 | `active_channels` | `32` | Query Active-NCA latent state channels (must be even) |
-| `active_steps` | `8` | Recurrent steps of Active-NCA per input |
+| `color_channels` | `0` | Optional shared per-color `3x3` cellular channels ($S_{10}$ symmetry) |
+| `active_steps` | `12` | Recurrent steps of Active-NCA per input |
 | `active_mlp_hidden` | `64` | Hidden width of the Active-NCA `1x1` MLP |
 | `use_dilated_laplacian` | `False` | Optional `d=2` Laplacian filter (disabled by default for pure `3x3` locality) |
 | `energy_rank` | `8` | Rank $r$ of global symmetric factors $P_i, Q_i$ |
@@ -62,6 +63,7 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `support_shots` | `1` | Solved support pairs $s$ per episode |
 | `queries_per_episode` | `4` | Disjoint query pairs $m$ per episode |
 | `episodes_per_rule` | `None` | Optional cap on sampled episodes per rule per epoch (`None` uses full bank) |
+| `permute_all_colors` | `False` | Permute all 10 colors `0..9` (including `0`) identically across an episode |
 | `batch_size` | `32` | Parallel episodes per optimizer step |
 | `epochs` | `200` | Training meta-epochs |
 | `lr` / `min_lr` | `2e-3` / `1e-4` | Peak and asymptotic AdamW learning rates |

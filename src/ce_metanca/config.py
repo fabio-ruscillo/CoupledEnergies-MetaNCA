@@ -18,6 +18,7 @@ class ModelConfig:
     meta_mlp_hidden: int = 128
     support_steps: int = 6
     active_channels: int = 32
+    color_channels: int = 0
     active_steps: int = 12
     active_mlp_hidden: int = 64
     use_dilated_laplacian: bool = False
@@ -51,8 +52,8 @@ class ModelConfig:
                 raise ValueError(f"{name} must be at least 1.")
         if self.num_colors < 2:
             raise ValueError("num_colors must be at least 2 (background + color).")
-        if self.support_steps < 0:
-            raise ValueError("support_steps must be nonnegative.")
+        if self.support_steps < 0 or self.color_channels < 0:
+            raise ValueError("support_steps and color_channels must be nonnegative.")
         if self.active_channels % 2 != 0:
             raise ValueError("active_channels must be even for 2-head attention.")
         if self.jitter_max_rounds < self.adaptation_rounds:
@@ -108,6 +109,7 @@ class TrainConfig:
     support_shots: int = 1
     queries_per_episode: int = 4
     episodes_per_rule: int | None = None
+    permute_all_colors: bool = False
     batch_size: int = 32
     epochs: int = 200
     lr: float = 2e-3

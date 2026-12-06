@@ -11,7 +11,6 @@ from .energy import (
     EnergyPotentials,
     HybridEnergyHeads,
     compute_fields,
-    fixed_margin_cross_entropy,
     funnel_pseudolikelihood_loss,
 )
 from .nca import ActiveGridNCA, MetaRuleNCA, SupportResidualEncoder
@@ -34,6 +33,19 @@ def _repeat_rule(rule_program: Tensor, repeats: int) -> Tensor:
     )
 
 
+def _slice_potentials(pot: EnergyPotentials, sl: slice) -> EnergyPotentials:
+    """Slice a batch range out of fused EnergyPotentials."""
+    return EnergyPotentials(
+        unary=pot.unary[sl],
+        edge_right=pot.edge_right[sl],
+        edge_down=pot.edge_down[sl],
+        p=pot.p[sl],
+        q=pot.q[sl],
+        height=pot.height,
+        width=pot.width,
+    )
+
+
 class CEMetaNCA(nn.Module):
     """Coupled Energy MetaLearnNCA for episodic ARC grid reasoning."""
 
@@ -43,6 +55,7 @@ class CEMetaNCA(nn.Module):
         self.active_nca = ActiveGridNCA(
             num_colors=config.num_colors,
             active_channels=config.active_channels,
+            color_channels=config.color_channels,
             rule_channels=config.rule_channels,
             rule_grid_size=config.rule_grid_size,
             steps=config.active_steps,
@@ -53,6 +66,7 @@ class CEMetaNCA(nn.Module):
         )
         self.energy_heads = HybridEnergyHeads(
             active_channels=config.active_channels,
+            color_channels=config.color_channels,
             num_colors=config.num_colors,
             energy_rank=config.energy_rank,
             edge_rank=config.edge_rank,
@@ -65,6 +79,7 @@ class CEMetaNCA(nn.Module):
             meta_channels=config.meta_hidden_channels,
             rule_grid_size=config.rule_grid_size,
             d_model=config.active_channels,
+            color_channels=config.color_channels,
             support_steps=config.support_steps,
             hidden_dim=config.active_mlp_hidden,
             firing_rate=config.firing_rate,
@@ -105,8 +120,12 @@ class CEMetaNCA(nn.Module):
         generator: torch.Generator | None = None,
     ) -> EnergyPotentials:
         """Run Active-NCA once on [B, H, W] queries and emit FP32+ energy heads."""
-        features = self.active_nca(query_inputs, rule_program, generator=generator)
-        return self.energy_heads(features, query_inputs)
+        features, col_features = self.active_nca.forward_with_colors(
+            query_inputs, rule_program, generator=generator
+        )
+        return self.energy_heads(
+            features, query_inputs, color_features=col_features
+        )
 
     def _support_residuals(
         self,
@@ -241,29 +260,36 @@ class CEMetaNCA(nn.Module):
         loss_dtype = (
             torch.float64 if final_rule.dtype == torch.float64 else torch.float32
         )
-        # Fuse round-1 and final-round query encoding into one GPU batch launch.
+        # Fuse query rounds (and final-round supports when same HxW) in one batch.
         num_sup = len(supervise_indices)
-        rep_rules = torch.cat(
-            [_repeat_rule(trace.programs[i], num_queries) for i in supervise_indices],
-            dim=0,
+        q_rules = [
+            _repeat_rule(trace.programs[i], num_queries) for i in supervise_indices
+        ]
+        shots = support_inputs.shape[1]
+        s_h, s_w = support_inputs.shape[-2:]
+        fuse_supports = train_cfg.support_loss_weight > 0.0 and (s_h, s_w) == (
+            height,
+            width,
         )
-        fused_qx = flat_qx.repeat(num_sup, 1, 1)
-        fused_pot = self.encode_query_energy(fused_qx, rep_rules, generator=generator)
+        if fuse_supports:
+            flat_sx = support_inputs.reshape(batch * shots, s_h, s_w)
+            rep_rules = torch.cat(
+                [*q_rules, _repeat_rule(final_rule, shots)], dim=0
+            )
+            fused_in = torch.cat([flat_qx.repeat(num_sup, 1, 1), flat_sx], dim=0)
+        else:
+            rep_rules = torch.cat(q_rules, dim=0)
+            fused_in = flat_qx.repeat(num_sup, 1, 1)
+
+        fused_pot = self.encode_query_energy(fused_in, rep_rules, generator=generator)
 
         chunk = batch * num_queries
         total_loss = flat_qx.new_zeros((), dtype=loss_dtype)
         last_stats: dict[str, Tensor] = {}
 
         for s_idx, weight in enumerate(weights):
-            sl = slice(s_idx * chunk, (s_idx + 1) * chunk)
-            q_pot = EnergyPotentials(
-                unary=fused_pot.unary[sl],
-                edge_right=fused_pot.edge_right[sl],
-                edge_down=fused_pot.edge_down[sl],
-                p=fused_pot.p[sl],
-                q=fused_pot.q[sl],
-                height=fused_pot.height,
-                width=fused_pot.width,
+            q_pot = _slice_potentials(
+                fused_pot, slice(s_idx * chunk, (s_idx + 1) * chunk)
             )
             q_loss, last_stats = funnel_pseudolikelihood_loss(
                 q_pot,
@@ -283,13 +309,29 @@ class CEMetaNCA(nn.Module):
             total_loss = total_loss + weight * q_loss
 
         if train_cfg.support_loss_weight > 0.0:
-            _, _, supp_pot = self._support_residuals(
-                support_inputs, support_targets, final_rule, generator=generator
+            flat_sx = support_inputs.reshape(batch * shots, s_h, s_w)
+            flat_sy = support_targets.reshape(batch * shots, s_h, s_w)
+            if fuse_supports:
+                supp_pot = _slice_potentials(fused_pot, slice(num_sup * chunk, None))
+            else:
+                supp_pot = self.encode_query_energy(
+                    flat_sx, _repeat_rule(final_rule, shots), generator=generator
+                )
+            supp_loss, _ = funnel_pseudolikelihood_loss(
+                supp_pot,
+                flat_sx,
+                flat_sy,
+                bridge_weight=train_cfg.bridge_weight,
+                bridge_min_rate=train_cfg.bridge_min_rate,
+                bridge_max_rate=train_cfg.bridge_max_rate,
+                traj_weight=train_cfg.traj_weight,
+                traj_steps=train_cfg.traj_steps,
+                traj_beta=train_cfg.traj_beta,
+                traj_eta=train_cfg.traj_eta,
+                changed_pixel_weight=train_cfg.changed_pixel_weight,
+                energy_reg=train_cfg.energy_reg,
+                generator=generator,
             )
-            supp_sites = support_targets.shape[-2] * support_targets.shape[-1]
-            flat_sy = support_targets.reshape(-1, supp_sites)
-            supp_fields = compute_fields(supp_pot, flat_sy)
-            supp_loss = fixed_margin_cross_entropy(-supp_fields, flat_sy)
             total_loss = total_loss + train_cfg.support_loss_weight * supp_loss
         else:
             supp_loss = total_loss.new_zeros(())

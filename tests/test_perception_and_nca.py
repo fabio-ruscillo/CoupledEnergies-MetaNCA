@@ -132,3 +132,67 @@ def test_pre_rmsnorm_prevents_exponential_blowup_under_large_weights():
     # 12 steps with per-step |delta| <= 1 cannot exceed magnitude 12.0.
     assert out.abs().max().item() <= 12.0
     assert torch.isfinite(out).all()
+
+
+def test_engram_9pt_laplacian_and_saddle_detect_diagonal_neighbors():
+    """Verify symmetric opposite diagonals produce nonzero Laplacian and saddle."""
+    perc = CellPerception(
+        in_channels=1, circular=False, include_dilated_laplacian=False
+    )
+    main_diag = torch.zeros(1, 1, 3, 3)
+    main_diag[0, 0, 0, 0] = 1.0
+    main_diag[0, 0, 2, 2] = 1.0
+
+    anti_diag = torch.zeros(1, 1, 3, 3)
+    anti_diag[0, 0, 0, 2] = 1.0
+    anti_diag[0, 0, 2, 0] = 1.0
+
+    out_main = perc(main_diag)
+    out_anti = perc(anti_diag)
+    # Center cell (1, 1): Engram 9-pt Laplacian is +2/12 = 1/6; saddle is +/-0.5.
+    torch.testing.assert_close(out_main[0, 3, 1, 1], torch.tensor(1.0 / 6.0))
+    torch.testing.assert_close(out_main[0, 4, 1, 1], torch.tensor(0.5))
+    torch.testing.assert_close(out_anti[0, 3, 1, 1], torch.tensor(1.0 / 6.0))
+    torch.testing.assert_close(out_anti[0, 4, 1, 1], torch.tensor(-0.5))
+
+
+def test_color_stream_preserves_empty_memory_and_backpropagates():
+    """Verify per-color NCA stream keeps empty-rule FiLM invariance and gradients."""
+    torch.manual_seed(11)
+    active = ActiveGridNCA(
+        num_colors=4,
+        active_channels=8,
+        color_channels=4,
+        rule_channels=4,
+        rule_grid_size=2,
+        steps=4,
+        hidden_dim=16,
+        firing_rate=1.0,
+    ).eval()
+    with torch.no_grad():
+        active.update.fc2.weight.fill_(0.1)
+        active.color_update.fc2.weight.fill_(0.1)
+        active.film_proj.weight.fill_(1.5)
+        active.color_film_proj.weight.fill_(1.5)
+
+    inp = torch.tensor([[[0, 1, 2], [2, 3, 0], [1, 0, 3]]], dtype=torch.long)
+    empty_rule = torch.zeros(1, 4, 2, 2)
+    h_a, col_a = active.forward_with_colors(inp, empty_rule)
+    assert col_a is not None
+    assert col_a.shape == (1, 9, 4, 4)
+
+    with torch.no_grad():
+        active.film_proj.weight.zero_()
+        active.color_film_proj.weight.zero_()
+    h_b, col_b = active.forward_with_colors(inp, empty_rule)
+    torch.testing.assert_close(h_a, h_b)
+    torch.testing.assert_close(col_a, col_b)
+
+    active.train()
+    rule = torch.randn(1, 4, 2, 2, requires_grad=True)
+    h_t, col_t = active.forward_with_colors(inp, rule)
+    assert col_t is not None
+    (h_t.sum() + col_t.sum()).backward()
+    assert rule.grad is not None
+    assert rule.grad.abs().sum().item() > 0.0
+    assert active.color_stem.weight.grad.abs().sum().item() > 0.0

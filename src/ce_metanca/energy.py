@@ -48,6 +48,7 @@ class HybridEnergyHeads(nn.Module):
     def __init__(
         self,
         active_channels: int = 32,
+        color_channels: int = 0,
         num_colors: int = 10,
         energy_rank: int = 8,
         edge_rank: int = 4,
@@ -55,6 +56,7 @@ class HybridEnergyHeads(nn.Module):
         copy_bias_init: float = 1.0,
     ) -> None:
         super().__init__()
+        self.color_channels = color_channels
         self.num_colors = num_colors
         self.energy_rank = energy_rank
         self.edge_rank = edge_rank
@@ -69,6 +71,20 @@ class HybridEnergyHeads(nn.Module):
         self.right_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
         self.down_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
         self.global_pq = nn.Linear(active_channels, 2 * num_colors * energy_rank)
+
+        if color_channels > 0:
+            # Shared S_10-equivariant heads score unseen query colors identically.
+            pair_dim = 2 * color_channels
+            self.col_ctx = nn.Linear(active_channels, color_channels)
+            self.col_unary = nn.Sequential(
+                nn.Linear(pair_dim, pair_dim),
+                nn.ReLU(),
+                nn.Linear(pair_dim, 1),
+            )
+            self.col_edge_r = nn.Linear(pair_dim, 2 * edge_rank)
+            self.col_edge_d = nn.Linear(pair_dim, 2 * edge_rank)
+            self.col_pq = nn.Linear(pair_dim, 2 * energy_rank)
+
         self.register_buffer("color_eye", torch.eye(num_colors), persistent=False)
 
     def _eval_edges(
@@ -80,6 +96,10 @@ class HybridEnergyHeads(nn.Module):
         x_b_oh: Tensor,
         rows: int,
         cols: int,
+        *,
+        col_edge_proj: nn.Linear | None = None,
+        col_a: Tensor | None = None,
+        col_b: Tensor | None = None,
     ) -> Tensor:
         batch = left_or_top.shape[0]
         c = self.num_colors
@@ -90,17 +110,31 @@ class HybridEnergyHeads(nn.Module):
         potts_w = raw[..., 0:1].unsqueeze(-1)
         copy_edge_w = raw[..., 1:2].unsqueeze(-1)
         factors = raw[..., 2:].view(batch, rows, cols, c, 2, self.edge_rank)
-        low_rank = torch.einsum(
-            "bxyuk,bxyvk->bxyuv", factors[..., 0, :], factors[..., 1, :]
-        ) / (self.edge_rank**0.5)
+        f_u = factors[..., 0, :]
+        f_v = factors[..., 1, :]
+        if col_edge_proj is not None and col_a is not None and col_b is not None:
+            ca = col_edge_proj(col_a).view(batch, rows, cols, c, 2, self.edge_rank)
+            cb = col_edge_proj(col_b).view(batch, rows, cols, c, 2, self.edge_rank)
+            f_u = f_u + ca[..., 0, :]
+            f_v = f_v + cb[..., 1, :]
+        low_rank = torch.einsum("bxyuk,bxyvk->bxyuv", f_u, f_v) / (
+            self.edge_rank**0.5
+        )
         eye = self.color_eye.to(raw.dtype)
         # Color-equivariant Potts + input-edge preservation cut edge overfitting.
         input_pair = x_a_oh.unsqueeze(-1) * x_b_oh.unsqueeze(-2)
         return -potts_w * eye - copy_edge_w * input_pair + low_rank
 
-    def forward(self, features: Tensor, input_grids: Tensor) -> EnergyPotentials:
+    def forward(
+        self,
+        features: Tensor,
+        input_grids: Tensor,
+        *,
+        color_features: Tensor | None = None,
+    ) -> EnergyPotentials:
         """Compute FP32+ energy coefficients from H [B, N, C_act] and [B, H, W] X."""
         batch, height, width = input_grids.shape
+        sites = height * width
         # Evaluate energy heads in at least FP32 so small margin differences survive.
         with torch.amp.autocast(device_type=features.device.type, enabled=False):
             head_dtype = self.unary_head.weight.dtype
@@ -109,9 +143,18 @@ class HybridEnergyHeads(nn.Module):
             )
             h_work = features.to(work_dtype)
             x_oh_grid = F.one_hot(input_grids.long(), self.num_colors).to(work_dtype)
-            x_oh = x_oh_grid.view(batch, height * width, self.num_colors)
+            x_oh = x_oh_grid.view(batch, sites, self.num_colors)
 
             unary = self.unary_head(h_work) - self.copy_gate(h_work) * x_oh
+            col_pair: Tensor | None = None
+            col_grid: Tensor | None = None
+            if self.color_channels > 0 and color_features is not None:
+                c_work = color_features.to(work_dtype)
+                ctx = self.col_ctx(h_work).unsqueeze(-2).expand_as(c_work)
+                col_pair = torch.cat((c_work, ctx), dim=-1)
+                unary = unary + self.col_unary(col_pair).squeeze(-1)
+                col_grid = col_pair.view(batch, height, width, self.num_colors, -1)
+
             h_grid = h_work.view(batch, height, width, -1)
 
             edge_right = self._eval_edges(
@@ -122,6 +165,9 @@ class HybridEnergyHeads(nn.Module):
                 x_oh_grid[:, :, 1:],
                 height,
                 width - 1,
+                col_edge_proj=self.col_edge_r if col_grid is not None else None,
+                col_a=col_grid[:, :, :-1] if col_grid is not None else None,
+                col_b=col_grid[:, :, 1:] if col_grid is not None else None,
             )
             edge_down = self._eval_edges(
                 self.down_edge_mlp,
@@ -131,12 +177,20 @@ class HybridEnergyHeads(nn.Module):
                 x_oh_grid[:, 1:, :],
                 height - 1,
                 width,
+                col_edge_proj=self.col_edge_d if col_grid is not None else None,
+                col_a=col_grid[:, :-1, :] if col_grid is not None else None,
+                col_b=col_grid[:, 1:, :] if col_grid is not None else None,
             )
 
             # Intensive 1/sqrt(N*r) scaling keeps all-to-all global fields O(1)/site.
-            pq_scale = max(1, height * width * self.energy_rank) ** 0.5
-            pq = (self.global_pq(h_work) / pq_scale).view(
-                batch, height * width, self.num_colors, 2, self.energy_rank
+            pq_scale = max(1, sites * self.energy_rank) ** 0.5
+            raw_pq = self.global_pq(h_work).view(
+                batch, sites, self.num_colors, 2 * self.energy_rank
+            )
+            if col_pair is not None:
+                raw_pq = raw_pq + self.col_pq(col_pair)
+            pq = (raw_pq / pq_scale).view(
+                batch, sites, self.num_colors, 2, self.energy_rank
             )
             p = pq[..., 0, :]
             q = pq[..., 1, :]

@@ -526,6 +526,7 @@ def train_model(
                     generator=sample_gen,
                     augment=True,
                     episodes_per_rule=config.train.episodes_per_rule,
+                    permute_all_colors=config.train.permute_all_colors,
                 )
                 usable = (
                     (len(batches) // world_size) * world_size

@@ -106,9 +106,14 @@ def count_epoch_batches(
 
 
 def _augment_uniform_episodes(
-    x_all: Tensor, y_all: Tensor, num_colors: int, generator: torch.Generator
+    x_all: Tensor,
+    y_all: Tensor,
+    num_colors: int,
+    generator: torch.Generator,
+    *,
+    permute_all_colors: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Apply vectorized C4 rotations and palette bijections across all episodes."""
+    """Apply vectorized C4 rotations and episode-consistent palette bijections."""
     num_ep = x_all.shape[0]
     turns = torch.randint(4, (num_ep,), generator=generator)
     for k in (1, 2, 3):
@@ -117,10 +122,13 @@ def _augment_uniform_episodes(
             x_all[mask] = torch.rot90(x_all[mask], k, dims=(-2, -1))
             y_all[mask] = torch.rot90(y_all[mask], k, dims=(-2, -1))
 
-    # Build [N_ep, num_colors] bijections keeping background color 0 fixed.
-    scores = torch.rand(num_ep, num_colors - 1, generator=generator)
-    fg = scores.argsort(dim=1) + 1
-    palettes = torch.cat((torch.zeros(num_ep, 1, dtype=torch.long), fg), dim=1)
+    if permute_all_colors:
+        scores = torch.rand(num_ep, num_colors, generator=generator)
+        palettes = scores.argsort(dim=1)
+    else:
+        scores = torch.rand(num_ep, num_colors - 1, generator=generator)
+        fg = scores.argsort(dim=1) + 1
+        palettes = torch.cat((torch.zeros(num_ep, 1, dtype=torch.long), fg), dim=1)
     ep_idx = torch.arange(num_ep)[:, None, None, None]
     x_long = x_all.long()
     y_long = y_all.long()
@@ -137,6 +145,7 @@ def sample_episodic_batches(
     generator: torch.Generator,
     augment: bool = True,
     episodes_per_rule: int | None = None,
+    permute_all_colors: bool = False,
 ) -> list[EpisodeBatch]:
     """Partition one epoch over split_name into disjoint support+query episodes."""
     if split_name not in dataset.splits:
@@ -187,7 +196,11 @@ def sample_episodic_batches(
 
         if augment:
             x_all, y_all = _augment_uniform_episodes(
-                x_all, y_all, dataset.num_colors, generator
+                x_all,
+                y_all,
+                dataset.num_colors,
+                generator,
+                permute_all_colors=permute_all_colors,
             )
         else:
             x_all = x_all.long()
@@ -225,7 +238,9 @@ def sample_episodic_batches(
             qy = y_bank[idx[support_shots:]].long()
             if augment:
                 transform = sample_episode_transform(
-                    dataset.num_colors, generator=generator
+                    dataset.num_colors,
+                    generator=generator,
+                    permute_all_colors=permute_all_colors,
                 )
                 sx, sy = transform.apply_pair(sx, sy)
                 qx, qy = transform.apply_pair(qx, qy)

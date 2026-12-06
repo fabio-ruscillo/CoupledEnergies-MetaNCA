@@ -102,3 +102,47 @@ def test_episodes_per_rule_caps_sampled_episodes_and_casts_to_int64(tmp_path):
     assert len(batches) == 1
     assert batches[0].support_inputs.shape == (1, 1, 2, 2)
     assert batches[0].support_inputs.dtype == torch.int64
+
+
+def test_permute_all_colors_permutes_zero_consistently_across_episode(tmp_path):
+    """Verify full S_10 palette augmentation permutes color 0 identically."""
+    splits = {"train": ["r_zero"], "validation": ["r_zero"], "test": ["r_zero"]}
+    (tmp_path / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+    rule_dir = tmp_path / "rules" / "r_zero"
+    rule_dir.mkdir(parents=True)
+    # Rule maps every 0 to 1 and leaves non-zero cells unchanged.
+    inp = np.zeros((8, 2, 2), dtype=np.int64)
+    inp[:, 0, 1] = 2
+    out = np.where(inp == 0, 1, inp)
+    np.savez(rule_dir / "examples.npz", inputs=inp, outputs=out)
+
+    dataset = load_rule_dataset(tmp_path, num_colors=10)
+    seen_nonzero_bg = False
+    gen = torch.Generator().manual_seed(5)
+    for _ in range(12):
+        batches = sample_episodic_batches(
+            dataset,
+            "train",
+            support_shots=2,
+            queries_per_episode=2,
+            batch_size=2,
+            generator=gen,
+            augment=True,
+            permute_all_colors=True,
+        )
+        batch = batches[0]
+        for ep in range(batch.support_inputs.shape[0]):
+            # Most frequent color in support input (3 of 4 pixels) is transformed 0.
+            s_vals, s_counts = batch.support_inputs[ep, 0].unique(return_counts=True)
+            c0 = int(s_vals[s_counts.argmax()].item())
+            if c0 != 0:
+                seen_nonzero_bg = True
+            # Query must use the exact same mapped colors c0 -> c1 as supports.
+            s_target_vals = batch.support_targets[ep, 0][
+                batch.support_inputs[ep, 0] == c0
+            ]
+            c1 = int(s_target_vals[0].item())
+            q_in = batch.query_inputs[ep, 0]
+            q_out = batch.query_targets[ep, 0]
+            assert torch.all(q_out[q_in == c0] == c1)
+    assert seen_nonzero_bg

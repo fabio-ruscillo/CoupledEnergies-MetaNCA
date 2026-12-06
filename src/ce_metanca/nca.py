@@ -10,16 +10,23 @@ from .geometry import coordinate_features, rule_coordinates
 
 
 def _build_base_kernels() -> Tensor:
-    """Return fixed [4, 1, 3, 3] identity, Sobel-x, Sobel-y, and Laplacian stencils."""
+    """Return [5, 1, 3, 3] identity, Sobel, Engram 9-pt Laplacian, and saddle."""
     identity = torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
     sobel_x = (
         torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) / 8.0
     )
     sobel_y = sobel_x.T.clone()
+    # EngramNCA isotropic 9-point 3x3 Laplacian: diagonals weighted half of cardinals.
     laplacian = (
-        torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]]) * 0.25
+        torch.tensor([[1.0, 2.0, 1.0], [2.0, -12.0, 2.0], [1.0, 2.0, 1.0]]) / 12.0
     )
-    return torch.stack((identity, sobel_x, sobel_y, laplacian), dim=0).unsqueeze(1)
+    # Pure 3x3 diagonal saddle resolves main-diagonal vs anti-diagonal X-patterns.
+    diag_saddle = (
+        torch.tensor([[1.0, 0.0, -1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 1.0]]) * 0.25
+    )
+    return torch.stack(
+        (identity, sobel_x, sobel_y, laplacian, diag_saddle), dim=0
+    ).unsqueeze(1)
 
 
 class CellPerception(nn.Module):
@@ -44,7 +51,17 @@ class CellPerception(nn.Module):
 
     @property
     def num_filters(self) -> int:
-        return 5 if self.include_dilated_laplacian else 4
+        return 6 if self.include_dilated_laplacian else 5
+
+    def _forward_dilated(self, flat: Tensor, batch: int, channels: int) -> Tensor:
+        height, width = flat.shape[-2], flat.shape[-1]
+        lap_w = self.dilated_lap_weight.to(flat.dtype)
+        if self.circular:
+            padded = F.pad(flat, (2, 2, 2, 2), mode="circular")
+            lap_d2 = F.conv2d(padded, lap_w, dilation=2)
+        else:
+            lap_d2 = F.conv2d(flat, lap_w, padding=2, dilation=2)
+        return lap_d2.view(batch, channels, height, width)
 
     def _forward_cuda(self, state: Tensor) -> Tensor:
         batch, channels, height, width = state.shape
@@ -54,24 +71,19 @@ class CellPerception(nn.Module):
             local = F.conv2d(F.pad(flat, (1, 1, 1, 1), mode="circular"), weight)
         else:
             local = F.conv2d(flat, weight, padding=1)
-        grouped = local.view(batch, channels * 4, height, width)
+        grouped = local.view(batch, channels * 5, height, width)
         if not self.include_dilated_laplacian:
             return grouped
-
-        lap_w = self.dilated_lap_weight.to(state.dtype)
-        if self.circular:
-            lap_d2 = F.conv2d(
-                F.pad(flat, (2, 2, 2, 2), mode="circular"), lap_w, dilation=2
-            )
-        else:
-            lap_d2 = F.conv2d(flat, lap_w, padding=2, dilation=2)
-        return torch.cat((grouped, lap_d2.view(batch, channels, height, width)), dim=1)
+        return torch.cat(
+            (grouped, self._forward_dilated(flat, batch, channels)), dim=1
+        )
 
     def forward(self, state: Tensor) -> Tensor:
         """Return [B, num_filters * C, H, W] perceived neighborhood features."""
         if state.is_cuda:
             return self._forward_cuda(state)
 
+        batch, channels, height, width = state.shape
         pad_mode = "circular" if self.circular else "constant"
         p = F.pad(state, (1, 1, 1, 1), mode=pad_mode)
         tl, tc, tr = p[:, :, :-2, :-2], p[:, :, :-2, 1:-1], p[:, :, :-2, 2:]
@@ -80,22 +92,18 @@ class CellPerception(nn.Module):
 
         sobel_x = ((tr - tl) + 2.0 * (mr - ml) + (br - bl)) * 0.125
         sobel_y = ((bl - tl) + 2.0 * (bc - tc) + (br - tr)) * 0.125
-        lap = ((tc + bc + ml + mr) - 4.0 * state) * 0.25
-        grouped = torch.stack((state, sobel_x, sobel_y, lap), dim=2).flatten(1, 2)
+        lap = (2.0 * (tc + bc + ml + mr) + (tl + tr + bl + br) - 12.0 * state) / 12.0
+        saddle = ((tl + br) - (tr + bl)) * 0.25
+        grouped = torch.stack((state, sobel_x, sobel_y, lap, saddle), dim=2).flatten(
+            1, 2
+        )
         if not self.include_dilated_laplacian:
             return grouped
 
-        p2 = F.pad(state, (2, 2, 2, 2), mode=pad_mode)
-        lap_d2 = (
-            (
-                p2[:, :, :-4, 2:-2]
-                + p2[:, :, 4:, 2:-2]
-                + p2[:, :, 2:-2, :-4]
-                + p2[:, :, 2:-2, 4:]
-            )
-            - 4.0 * state
-        ) * 0.25
-        return torch.cat((grouped, lap_d2), dim=1)
+        flat = state.reshape(batch * channels, 1, height, width)
+        return torch.cat(
+            (grouped, self._forward_dilated(flat, batch, channels)), dim=1
+        )
 
 
 class CellularUpdateBlock(nn.Module):
@@ -130,7 +138,16 @@ class CellularUpdateBlock(nn.Module):
         hidden = F.relu(self.fc1(normed))
         if film is not None:
             gamma, beta = film.permute(0, 2, 3, 1).chunk(2, dim=-1)
-            hidden = (1.0 + torch.tanh(gamma)) * hidden + torch.tanh(beta)
+            if gamma.shape[0] != hidden.shape[0]:
+                # Broadcast per-grid rule FiLM across per-color planes without copying.
+                bs = gamma.shape[0]
+                colors = hidden.shape[0] // bs
+                grouped = hidden.view(bs, colors, *hidden.shape[1:])
+                g = torch.tanh(gamma).unsqueeze(1)
+                b = torch.tanh(beta).unsqueeze(1)
+                hidden = ((1.0 + g) * grouped + b).reshape_as(hidden)
+            else:
+                hidden = (1.0 + torch.tanh(gamma)) * hidden + torch.tanh(beta)
         raw_delta = self.fc2(self.drop(hidden))
         return torch.tanh(raw_delta).permute(0, 3, 1, 2)
 
@@ -168,6 +185,7 @@ class SupportResidualEncoder(nn.Module):
         meta_channels: int,
         rule_grid_size: int,
         d_model: int = 32,
+        color_channels: int = 0,
         support_steps: int = 6,
         hidden_dim: int = 64,
         firing_rate: float = 0.5,
@@ -177,10 +195,30 @@ class SupportResidualEncoder(nn.Module):
         self.num_colors = num_colors
         self.rule_channels = rule_channels
         self.rule_grid_size = rule_grid_size
+        self.color_channels = color_channels
         self.support_steps = support_steps
         self.firing_rate = firing_rate
+        self.num_heads = 4 if rule_channels % 4 == 0 else 1
+        self.head_dim = rule_channels // self.num_heads
 
-        in_channels = 5 * num_colors + 3
+        if color_channels > 0:
+            # Shared 3x3 cellular stream across all 10 colors for S_10 symmetry.
+            self.color_stem = nn.Conv2d(8, color_channels, kernel_size=3, padding=1)
+            self.color_perc = CellPerception(
+                color_channels, circular=False, include_dilated_laplacian=False
+            )
+            col_perc_ch = (
+                self.color_perc.num_filters * color_channels + 2 * color_channels + 8
+            )
+            self.color_update = CellularUpdateBlock(
+                col_perc_ch,
+                max(16, 3 * color_channels),
+                color_channels,
+                init_scale=0.0,
+                dropout=dropout,
+            )
+
+        in_channels = 5 * num_colors + 3 + 2 * color_channels
         self.stem = nn.Conv2d(in_channels, d_model, kernel_size=3, padding=1)
         # Local 3x3 NCA steps with clamped sensory anchor correlate distant edits.
         self.perception = CellPerception(
@@ -205,6 +243,46 @@ class SupportResidualEncoder(nn.Module):
             "rule_coords", rule_coordinates(rule_grid_size), persistent=False
         )
 
+    def _encode_color_invariant(
+        self,
+        x_oh: Tensor,
+        y_oh: Tensor,
+        diff: Tensor,
+        e_pl: Tensor,
+        e_init: Tensor,
+        coords: Tensor,
+        *,
+        generator: torch.Generator | None,
+    ) -> Tensor:
+        """Run shared per-color 3x3 steps and pool [mean_c, max_c] per pixel."""
+        batch, shots, height, width, colors = x_oh.shape
+        bs = batch * shots
+        per_col = torch.stack((x_oh, y_oh, diff, e_pl, e_init), dim=-1)
+        per_col = per_col.permute(0, 1, 4, 5, 2, 3).reshape(
+            bs * colors, 5, height, width
+        )
+        coords_col = coords.unsqueeze(0).expand(bs * colors, -1, -1, -1)
+        col_packed = torch.cat((per_col, coords_col), dim=1)
+
+        z_col = F.relu(self.color_stem(col_packed))
+        col_steps = min(4, max(2, self.support_steps // 2)) if self.support_steps else 0
+        for _ in range(col_steps):
+            z_view = z_col.view(bs, colors, self.color_channels, height, width)
+            c_mean = (
+                z_view.mean(dim=1, keepdim=True).expand_as(z_view).reshape_as(z_col)
+            )
+            c_max = (
+                z_view.amax(dim=1, keepdim=True).expand_as(z_view).reshape_as(z_col)
+            )
+            c_in = torch.cat((self.color_perc(z_col), c_mean, c_max, col_packed), dim=1)
+            c_delta = self.color_update(c_in)
+            z_col = z_col + apply_stochastic_mask(
+                c_delta, self.firing_rate, training=self.training, generator=generator
+            )
+
+        z_final = z_col.view(bs, colors, self.color_channels, height, width)
+        return torch.cat((z_final.mean(dim=1), z_final.amax(dim=1)), dim=1)
+
     def forward(
         self,
         rule_state: Tensor,
@@ -217,20 +295,27 @@ class SupportResidualEncoder(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Encode [B, s, H, W] supports + residuals into [B, C_rule, G, G] stimulus."""
         batch, shots, height, width = support_inputs.shape
+        bs = batch * shots
         dtype = rule_state.dtype
         x_oh = F.one_hot(support_inputs.long(), self.num_colors).to(dtype)
         y_oh = F.one_hot(support_targets.long(), self.num_colors).to(dtype)
         diff = y_oh - x_oh
+        e_pl_d = e_pl.to(dtype)
+        e_init_d = e_init.to(dtype)
 
         coords = coordinate_features(
             height, width, device=rule_state.device, dtype=dtype
         )
         coords_hw = coords.permute(1, 2, 0).expand(batch, shots, height, width, 3)
 
-        packed = torch.cat(
-            (x_oh, y_oh, diff, e_pl.to(dtype), e_init.to(dtype), coords_hw), dim=-1
-        )
-        packed = packed.reshape(batch * shots, height, width, -1).permute(0, 3, 1, 2)
+        packed = torch.cat((x_oh, y_oh, diff, e_pl_d, e_init_d, coords_hw), dim=-1)
+        packed = packed.reshape(bs, height, width, -1).permute(0, 3, 1, 2)
+        if self.color_channels > 0:
+            col_inv = self._encode_color_invariant(
+                x_oh, y_oh, diff, e_pl_d, e_init_d, coords, generator=generator
+            )
+            packed = torch.cat((packed, col_inv), dim=1)
+
         state = F.relu(self.stem(packed))
         for _ in range(self.support_steps):
             # Keep support grids and residuals clamped at every local cellular step.
@@ -244,8 +329,16 @@ class SupportResidualEncoder(nn.Module):
         coord_tokens = coords.flatten(1).transpose(0, 1).unsqueeze(0)
         tokens = tokens + self.pos_proj(coord_tokens)
 
-        keys = self.k_norm(self.key_proj(tokens))
-        values = self.val_proj(tokens)
+        keys = (
+            self.k_norm(self.key_proj(tokens))
+            .view(bs, -1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        values = (
+            self.val_proj(tokens)
+            .view(bs, -1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
 
         # Repeat current rule state across support shots for order-invariant readout.
         r_tokens = rule_state.flatten(2).transpose(1, 2)
@@ -256,15 +349,22 @@ class SupportResidualEncoder(nn.Module):
         queries = (
             queries.unsqueeze(1)
             .expand(-1, shots, -1, -1)
-            .reshape(batch * shots, -1, self.rule_channels)
+            .reshape(bs, -1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
         )
 
-        scale = math.sqrt(self.rule_channels)
-        attn = F.softmax(torch.bmm(queries, keys.transpose(1, 2)) / scale, dim=-1)
-        delta_a = torch.bmm(attn, values).view(
-            batch, shots, self.rule_grid_size, self.rule_grid_size, self.rule_channels
+        attended = F.scaled_dot_product_attention(queries, keys, values)
+        delta_a = (
+            attended.transpose(1, 2)
+            .reshape(
+                batch,
+                shots,
+                self.rule_grid_size,
+                self.rule_grid_size,
+                self.rule_channels,
+            )
+            .permute(0, 1, 4, 2, 3)
         )
-        delta_a = delta_a.permute(0, 1, 4, 2, 3)
 
         # Scale write strength by normalized residual norm so zero error stops edits.
         max_cell_norm = math.sqrt(2.0)
@@ -408,6 +508,7 @@ class ActiveGridNCA(nn.Module):
         self,
         num_colors: int = 10,
         active_channels: int = 32,
+        color_channels: int = 0,
         rule_channels: int = 24,
         rule_grid_size: int = 6,
         steps: int = 12,
@@ -419,6 +520,7 @@ class ActiveGridNCA(nn.Module):
         super().__init__()
         self.num_colors = num_colors
         self.active_channels = active_channels
+        self.color_channels = color_channels
         self.steps = steps
         self.firing_rate = firing_rate
 
@@ -426,12 +528,37 @@ class ActiveGridNCA(nn.Module):
         self.stem = nn.Conv2d(
             sensory_channels, active_channels, kernel_size=3, padding=1
         )
+        num_heads = 4 if active_channels % 4 == 0 else 2
         self.cross_read = RuleCrossReader(
             active_channels=active_channels,
             rule_channels=rule_channels,
             rule_grid_size=rule_grid_size,
-            num_heads=2,
+            num_heads=num_heads,
         )
+        if color_channels > 0:
+            # Coupled per-color 3x3 cellular stream handles unseen query hues cleanly.
+            self.color_stem = nn.Conv2d(4, color_channels, kernel_size=3, padding=1)
+            self.color_perc = CellPerception(
+                color_channels,
+                circular=False,
+                include_dilated_laplacian=use_dilated_laplacian,
+            )
+            self.h_to_col = nn.Conv2d(active_channels, color_channels, kernel_size=1)
+            color_hidden = max(16, 3 * color_channels)
+            self.color_film_proj = nn.Linear(
+                active_channels, 2 * color_hidden, bias=False
+            )
+            col_perc_ch = (
+                self.color_perc.num_filters * color_channels + 3 * color_channels + 4
+            )
+            self.color_update = CellularUpdateBlock(
+                col_perc_ch,
+                color_hidden,
+                color_channels,
+                init_scale=0.0,
+                dropout=dropout,
+            )
+
         # Zero padding preserves real ARC grid borders; 3x3 locality is default.
         self.perception = CellPerception(
             active_channels,
@@ -439,7 +566,9 @@ class ActiveGridNCA(nn.Module):
             include_dilated_laplacian=use_dilated_laplacian,
         )
         perc_channels = (
-            self.perception.num_filters * active_channels + sensory_channels
+            self.perception.num_filters * active_channels
+            + sensory_channels
+            + 2 * color_channels
         )
         # Bias-free FiLM projection keeps gamma = beta = 0 when rule memory is empty.
         self.film_proj = nn.Linear(active_channels, 2 * hidden_dim, bias=False)
@@ -451,6 +580,101 @@ class ActiveGridNCA(nn.Module):
             dropout=dropout,
         )
 
+    def forward_with_colors(
+        self,
+        input_grids: Tensor,
+        rule_program: Tensor,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Run T_lat steps -> ([B, H*W, C_active], [B, H*W, C, C_color] | None)."""
+        batch, height, width = input_grids.shape
+        dtype = rule_program.dtype
+        x_oh = F.one_hot(input_grids.long(), self.num_colors).permute(0, 3, 1, 2)
+        x_oh_d = x_oh.to(dtype)
+        coords = coordinate_features(
+            height, width, device=input_grids.device, dtype=dtype
+        )
+        # Keep original input and geometry clamped at every recurrent step.
+        sensory = torch.cat(
+            (x_oh_d, coords.unsqueeze(0).expand(batch, -1, -1, -1)), dim=1
+        )
+
+        state = F.relu(self.stem(sensory))
+        keys, values = self.cross_read.project_rule(rule_program)
+
+        z_col: Tensor | None = None
+        col_sensory: Tensor | None = None
+        col_summary: Tensor | None = None
+        if self.color_channels > 0:
+            x_col = x_oh_d.reshape(batch * self.num_colors, 1, height, width)
+            coords_col = coords.unsqueeze(0).expand(
+                batch * self.num_colors, -1, -1, -1
+            )
+            col_sensory = torch.cat((x_col, coords_col), dim=1)
+            z_col = F.relu(self.color_stem(col_sensory))
+            z_init = z_col.view(
+                batch, self.num_colors, self.color_channels, height, width
+            )
+            col_summary = torch.cat((z_init.mean(dim=1), z_init.amax(dim=1)), dim=1)
+
+        for step_idx in range(self.steps):
+            # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
+            msg = torch.tanh(self.cross_read.read_message(state, keys, values))
+            if z_col is not None and col_sensory is not None and step_idx % 2 == 0:
+                z_view = z_col.view(
+                    batch, self.num_colors, self.color_channels, height, width
+                )
+                m_c = z_view.mean(dim=1, keepdim=True)
+                a_c = z_view.amax(dim=1, keepdim=True)
+                c_mean = m_c.expand_as(z_view).reshape_as(z_col)
+                c_max = a_c.expand_as(z_view).reshape_as(z_col)
+                h_ctx = (
+                    self.h_to_col(state + msg)
+                    .unsqueeze(1)
+                    .expand(-1, self.num_colors, -1, -1, -1)
+                    .reshape_as(z_col)
+                )
+                c_film = self.color_film_proj(msg.permute(0, 2, 3, 1)).permute(
+                    0, 3, 1, 2
+                )
+                c_in = torch.cat(
+                    (self.color_perc(z_col), c_mean, c_max, h_ctx, col_sensory), dim=1
+                )
+                c_delta = self.color_update(c_in, film=c_film)
+                z_col = z_col + apply_stochastic_mask(
+                    c_delta,
+                    self.firing_rate,
+                    training=self.training,
+                    generator=generator,
+                )
+                z_next = z_col.view(
+                    batch, self.num_colors, self.color_channels, height, width
+                )
+                col_summary = torch.cat((z_next.mean(dim=1), z_next.amax(dim=1)), dim=1)
+
+            film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            if col_summary is not None:
+                perceived = torch.cat(
+                    (self.perception(state + msg), sensory, col_summary), dim=1
+                )
+            else:
+                perceived = torch.cat((self.perception(state + msg), sensory), dim=1)
+            delta = msg + self.update(perceived, film=film)
+            state = state + apply_stochastic_mask(
+                delta, self.firing_rate, training=self.training, generator=generator
+            )
+
+        flat_state = state.flatten(2).transpose(1, 2)
+        if z_col is None:
+            return flat_state, None
+        flat_col = (
+            z_col.view(batch, self.num_colors, self.color_channels, height * width)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+        return flat_state, flat_col
+
     def forward(
         self,
         input_grids: Tensor,
@@ -459,28 +683,6 @@ class ActiveGridNCA(nn.Module):
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Run T_lat cellular steps on [B, H, W] inputs -> [B, H*W, C_active] H."""
-        batch, height, width = input_grids.shape
-        dtype = rule_program.dtype
-        x_oh = F.one_hot(input_grids.long(), self.num_colors).permute(0, 3, 1, 2)
-        coords = coordinate_features(
-            height, width, device=input_grids.device, dtype=dtype
-        )
-        # Keep original input and geometry clamped at every recurrent step.
-        sensory = torch.cat(
-            (x_oh.to(dtype), coords.unsqueeze(0).expand(batch, -1, -1, -1)), dim=1
-        )
-
-        state = F.relu(self.stem(sensory))
-        keys, values = self.cross_read.project_rule(rule_program)
-
-        for _ in range(self.steps):
-            # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
-            msg = torch.tanh(self.cross_read.read_message(state, keys, values))
-            film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-            perceived = torch.cat((self.perception(state + msg), sensory), dim=1)
-            delta = msg + self.update(perceived, film=film)
-            state = state + apply_stochastic_mask(
-                delta, self.firing_rate, training=self.training, generator=generator
-            )
-
-        return state.flatten(2).transpose(1, 2)
+        return self.forward_with_colors(input_grids, rule_program, generator=generator)[
+            0
+        ]

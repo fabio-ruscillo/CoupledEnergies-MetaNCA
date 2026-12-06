@@ -74,10 +74,16 @@ class GridTransform:
 
 
 def sample_episode_transform(
-    num_colors: int, *, generator: torch.Generator
+    num_colors: int,
+    *,
+    generator: torch.Generator,
+    permute_all_colors: bool = False,
 ) -> GridTransform:
-    """Sample one C4 rotation and palette bijection (0 fixed) for an episode."""
+    """Sample one C4 rotation and palette bijection for an episode."""
     turns = int(torch.randint(4, (), generator=generator).item())
-    # Background color 0 remains invariant so empty canvas meaning is preserved.
+    if permute_all_colors:
+        full_perm = torch.randperm(num_colors, generator=generator)
+        return GridTransform(turns, tuple(full_perm.tolist()))
+    # Background color 0 remains invariant when non-zero foreground symmetry is chosen.
     foreground = torch.randperm(num_colors - 1, generator=generator) + 1
     return GridTransform(turns, (0, *foreground.tolist()))
