@@ -359,8 +359,23 @@ def compute_fields(potentials: EnergyPotentials, state: Tensor) -> Tensor:
     return potentials.unary + flat_local + global_pair
 
 
+def _energy_from_discrete_fields(
+    potentials: EnergyPotentials, z_flat: Tensor, fields: Tensor
+) -> Tensor:
+    """Compute exact E(z) = 0.5 * sum_i (U_i(z_i) + D_i(z_i | z)) in O(N)."""
+    idx = z_flat.long().unsqueeze(-1)
+    u_sel = potentials.unary.gather(-1, idx).squeeze(-1)
+    d_sel = fields.gather(-1, idx).squeeze(-1)
+    return 0.5 * (u_sel + d_sel).sum(dim=-1)
+
+
 def compute_energy(potentials: EnergyPotentials, state: Tensor) -> Tensor:
     """Evaluate total scalar energy E(state) of shape [B]."""
+    if state.dtype in (torch.int64, torch.int32, torch.int16, torch.uint8):
+        z_flat = state.reshape(state.shape[0], -1)
+        fields = _compute_discrete_fields(potentials, z_flat)
+        return _energy_from_discrete_fields(potentials, z_flat, fields)
+
     beliefs = _as_beliefs(potentials, state)
     batch = beliefs.shape[0]
     height, width = potentials.height, potentials.width
@@ -545,11 +560,12 @@ def funnel_pseudolikelihood_loss(
 
         if contrastive_weight > 0.0:
             # Scale-invariant global energy ranking forces E(Y_q) < E(Z_hard), E(X_q).
+            # Reuse clean_fields and d0 directly via E(z) = 0.5 * sum(U + D).
             sites_f = float(max(1, flat_target.shape[1]))
             norm_s = sites_f * scale.squeeze(-1).squeeze(-1)
-            e_true = compute_energy(potentials, flat_target)
+            e_true = _energy_from_discrete_fields(potentials, flat_target, clean_fields)
             e_hard = compute_energy(potentials, z_hard)
-            e_init = compute_energy(potentials, flat_input)
+            e_init = _energy_from_discrete_fields(potentials, flat_input, d0)
             ham_hard = (z_hard != flat_target).to(e_true.dtype).mean(dim=-1)
             ham_init = (flat_input != flat_target).to(e_true.dtype).mean(dim=-1)
             gap_hard = (e_true - e_hard) / norm_s + 0.5 * ham_hard

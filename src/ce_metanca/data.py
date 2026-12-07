@@ -119,6 +119,27 @@ def _effective_batch_size(
     return max(1, min(batch_size, (batch_size * adaptive_batch_area) // grid_area))
 
 
+def _select_epoch_rules(
+    rules: list[str],
+    *,
+    one_scale_per_rule: bool,
+    generator: torch.Generator | None = None,
+) -> list[str]:
+    """Optionally draw one random scale sub-bank per base rule for an epoch."""
+    if not one_scale_per_rule or not rules:
+        return rules
+    groups: dict[str, list[str]] = {}
+    for rid in rules:
+        groups.setdefault(rid.split("@", 1)[0], []).append(rid)
+    group_list = list(groups.values())
+    if all(len(g) == 1 for g in group_list):
+        return rules
+    if generator is None:
+        return [g[len(g) // 2] for g in group_list]
+    draws = torch.rand(len(group_list), generator=generator).tolist()
+    return [g[min(len(g) - 1, int(u * len(g)))] for g, u in zip(group_list, draws)]
+
+
 def count_epoch_batches(
     dataset: RuleDataset,
     split_name: str,
@@ -128,6 +149,7 @@ def count_epoch_batches(
     batch_size: int,
     episodes_per_rule: int | None = None,
     adaptive_batch_area: int | None = None,
+    one_scale_per_rule: bool = False,
 ) -> int:
     """Compute exact or shape-bucketed minibatch count per epoch."""
     if split_name not in dataset.splits:
@@ -137,8 +159,13 @@ def count_epoch_batches(
     if episodes_per_rule is not None and episodes_per_rule < 1:
         raise ValueError("episodes_per_rule must be None or at least 1.")
     episode_size = support_shots + queries_per_episode
+    selected = _select_epoch_rules(
+        dataset.splits[split_name],
+        one_scale_per_rule=one_scale_per_rule,
+        generator=None,
+    )
     by_shape: dict[tuple[tuple[int, ...], tuple[int, ...]], int] = {}
-    for rid in dataset.splits[split_name]:
+    for rid in selected:
         cnt = _rule_episode_count(
             dataset.inputs[rid].shape[0], episode_size, episodes_per_rule
         )
@@ -154,6 +181,27 @@ def count_epoch_batches(
         eff_bs = _effective_batch_size(batch_size, area, adaptive_batch_area)
         total_batches += math.ceil(ep_cnt / eff_bs)
     return total_batches
+
+
+def _apply_vectorized_palettes(
+    x_all: Tensor,
+    y_all: Tensor,
+    num_colors: int,
+    generator: torch.Generator,
+    *,
+    permute_all_colors: bool,
+) -> tuple[Tensor, Tensor]:
+    """Permute palette hues independently across [N, E, H, W] episode tensors."""
+    num_ep = x_all.shape[0]
+    if permute_all_colors:
+        scores = torch.rand(num_ep, num_colors, generator=generator)
+        palettes = scores.argsort(dim=1)
+    else:
+        scores = torch.rand(num_ep, num_colors - 1, generator=generator)
+        fg = scores.argsort(dim=1) + 1
+        palettes = torch.cat((torch.zeros(num_ep, 1, dtype=torch.long), fg), dim=1)
+    ep_idx = torch.arange(num_ep)[:, None, None, None]
+    return palettes[ep_idx, x_all.long()], palettes[ep_idx, y_all.long()]
 
 
 def _augment_square_episodes(
@@ -180,17 +228,9 @@ def _augment_square_episodes(
             x_all[mask] = torch.rot90(x_all[mask], k, dims=(-2, -1))
             y_all[mask] = torch.rot90(y_all[mask], k, dims=(-2, -1))
 
-    if permute_all_colors:
-        scores = torch.rand(num_ep, num_colors, generator=generator)
-        palettes = scores.argsort(dim=1)
-    else:
-        scores = torch.rand(num_ep, num_colors - 1, generator=generator)
-        fg = scores.argsort(dim=1) + 1
-        palettes = torch.cat((torch.zeros(num_ep, 1, dtype=torch.long), fg), dim=1)
-    ep_idx = torch.arange(num_ep)[:, None, None, None]
-    x_long = x_all.long()
-    y_long = y_all.long()
-    return palettes[ep_idx, x_long], palettes[ep_idx, y_long]
+    return _apply_vectorized_palettes(
+        x_all, y_all, num_colors, generator, permute_all_colors=permute_all_colors
+    )
 
 
 def sample_episodic_batches(
@@ -206,6 +246,7 @@ def sample_episodic_batches(
     permute_all_colors: bool = False,
     dihedral_augment: bool = False,
     adaptive_batch_area: int | None = None,
+    one_scale_per_rule: bool = False,
 ) -> list[EpisodeBatch]:
     """Partition one epoch over split_name into shape-aligned support+query batches."""
     if split_name not in dataset.splits:
@@ -215,7 +256,11 @@ def sample_episodic_batches(
     if episodes_per_rule is not None and episodes_per_rule < 1:
         raise ValueError("episodes_per_rule must be None or at least 1.")
 
-    rules = dataset.splits[split_name]
+    rules = _select_epoch_rules(
+        dataset.splits[split_name],
+        one_scale_per_rule=one_scale_per_rule,
+        generator=generator,
+    )
     if not rules:
         return []
 
@@ -284,10 +329,10 @@ def sample_episodic_batches(
             )
         return batches
 
-    # Multi-scale & rectangular path: transform first, then bucket by post-transform
-    # (H_in, W_in, H_out, W_out) so zero padding is ever needed inside NCA/energy.
+    # Vectorized multi-scale & rectangular path: group by base shape first, apply
+    # batched C4/D4 + palette ops per shape group, then route into post-D4 buckets.
     ShapeKey = tuple[int, int, int, int]
-    buckets: dict[ShapeKey, list[tuple[str, Tensor, Tensor, Tensor, Tensor]]] = {}
+    raw_groups: dict[ShapeKey, tuple[list[Tensor], list[Tensor], list[str]]] = {}
     for rule_id in rules:
         x_bank = dataset.inputs[rule_id]
         y_bank = dataset.outputs[rule_id]
@@ -296,47 +341,111 @@ def sample_episodic_batches(
         )
         if num_ep == 0:
             continue
-        perm = torch.randperm(x_bank.shape[0], generator=generator)
         usable = num_ep * episode_size
-        for start in range(0, usable, episode_size):
-            idx = perm[start : start + episode_size]
-            ep_x = x_bank[idx].long()
-            ep_y = y_bank[idx].long()
-            if augment:
-                transform = sample_episode_transform(
-                    dataset.num_colors,
-                    generator=generator,
-                    permute_all_colors=permute_all_colors,
-                    dihedral=dihedral_augment,
-                )
-                ep_x, ep_y = transform.apply_pair(ep_x, ep_y)
-            sx, qx = ep_x[:support_shots], ep_x[support_shots:]
-            sy, qy = ep_y[:support_shots], ep_y[support_shots:]
-            skey: ShapeKey = (
-                int(sx.shape[-2]),
-                int(sx.shape[-1]),
-                int(sy.shape[-2]),
-                int(sy.shape[-1]),
-            )
-            buckets.setdefault(skey, []).append((rule_id, sx, sy, qx, qy))
+        perm = torch.randperm(x_bank.shape[0], generator=generator)[:usable]
+        h_in, w_in = int(x_bank.shape[-2]), int(x_bank.shape[-1])
+        h_out, w_out = int(y_bank.shape[-2]), int(y_bank.shape[-1])
+        skey: ShapeKey = (h_in, w_in, h_out, w_out)
+        if skey not in raw_groups:
+            raw_groups[skey] = ([], [], [])
+        gx, gy, gr = raw_groups[skey]
+        gx.append(x_bank[perm].view(num_ep, episode_size, h_in, w_in))
+        gy.append(y_bank[perm].view(num_ep, episode_size, h_out, w_out))
+        gr.extend([rule_id] * num_ep)
 
-    if not buckets:
+    if not raw_groups:
         return []
 
+    post_buckets: dict[ShapeKey, tuple[list[Tensor], list[Tensor], list[str]]] = {}
+
+    def _add_post(key: ShapeKey, xb: Tensor, yb: Tensor, rids: list[str]) -> None:
+        if not rids:
+            return
+        if key not in post_buckets:
+            post_buckets[key] = ([], [], [])
+        px, py, pr = post_buckets[key]
+        px.append(xb)
+        py.append(yb)
+        pr.extend(rids)
+
+    for (h_in, w_in, h_out, w_out), (gx, gy, gr) in raw_groups.items():
+        x_grp = torch.cat(gx, dim=0).clone()
+        y_grp = torch.cat(gy, dim=0).clone()
+        if not augment:
+            _add_post((h_in, w_in, h_out, w_out), x_grp.long(), y_grp.long(), gr)
+            continue
+
+        if h_in == w_in and h_out == w_out:
+            x_aug, y_aug = _augment_square_episodes(
+                x_grp,
+                y_grp,
+                dataset.num_colors,
+                generator,
+                permute_all_colors=permute_all_colors,
+                dihedral=dihedral_augment,
+            )
+            _add_post((h_in, w_in, h_out, w_out), x_aug, y_aug, gr)
+            continue
+
+        num_g = x_grp.shape[0]
+        if dihedral_augment:
+            flips = torch.randint(2, (num_g,), generator=generator).bool()
+            if bool(flips.any()):
+                x_grp[flips] = torch.flip(x_grp[flips], dims=(-1,))
+                y_grp[flips] = torch.flip(y_grp[flips], dims=(-1,))
+
+        x_grp, y_grp = _apply_vectorized_palettes(
+            x_grp,
+            y_grp,
+            dataset.num_colors,
+            generator,
+            permute_all_colors=permute_all_colors,
+        )
+        turns = torch.randint(4, (num_g,), generator=generator)
+        m2 = turns == 2
+        if bool(m2.any()):
+            x_grp[m2] = torch.rot90(x_grp[m2], 2, dims=(-2, -1))
+            y_grp[m2] = torch.rot90(y_grp[m2], 2, dims=(-2, -1))
+
+        even_mask = (turns == 0) | m2
+        if bool(even_mask.any()):
+            even_idx = even_mask.nonzero(as_tuple=False).squeeze(-1).tolist()
+            _add_post(
+                (h_in, w_in, h_out, w_out),
+                x_grp[even_mask],
+                y_grp[even_mask],
+                [gr[i] for i in even_idx],
+            )
+
+        for k_odd in (1, 3):
+            mk = turns == k_odd
+            if bool(mk.any()):
+                odd_idx = mk.nonzero(as_tuple=False).squeeze(-1).tolist()
+                _add_post(
+                    (w_in, h_in, w_out, h_out),
+                    torch.rot90(x_grp[mk], k_odd, dims=(-2, -1)),
+                    torch.rot90(y_grp[mk], k_odd, dims=(-2, -1)),
+                    [gr[i] for i in odd_idx],
+                )
+
     all_batches: list[EpisodeBatch] = []
-    for (h_in, w_in, h_out, w_out), ep_list in buckets.items():
+    for (h_in, w_in, h_out, w_out), (px, py, pr) in post_buckets.items():
         area = max(h_in * w_in, h_out * w_out)
         eff_bs = _effective_batch_size(batch_size, area, adaptive_batch_area)
-        perm_b = torch.randperm(len(ep_list), generator=generator).tolist()
-        for start in range(0, len(perm_b), eff_bs):
-            chunk = [ep_list[i] for i in perm_b[start : start + eff_bs]]
+        perm_b = torch.randperm(len(pr), generator=generator)
+        x_b = torch.cat(px, dim=0)[perm_b]
+        y_b = torch.cat(py, dim=0)[perm_b]
+        perm_list = perm_b.tolist()
+        shuf_r = [pr[i] for i in perm_list]
+        for start in range(0, len(shuf_r), eff_bs):
+            end = start + eff_bs
             all_batches.append(
                 EpisodeBatch(
-                    support_inputs=torch.stack([item[1] for item in chunk], dim=0),
-                    support_targets=torch.stack([item[2] for item in chunk], dim=0),
-                    query_inputs=torch.stack([item[3] for item in chunk], dim=0),
-                    query_targets=torch.stack([item[4] for item in chunk], dim=0),
-                    rule_ids=tuple(item[0] for item in chunk),
+                    support_inputs=x_b[start:end, :support_shots],
+                    support_targets=y_b[start:end, :support_shots],
+                    query_inputs=x_b[start:end, support_shots:],
+                    query_targets=y_b[start:end, support_shots:],
+                    rule_ids=tuple(shuf_r[start:end]),
                 )
             )
 

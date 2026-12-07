@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 import torch
 
 from ce_metanca.analysis import load_history, summarize_history
@@ -440,3 +441,133 @@ def test_adapt_rule_heterogeneous_matches_uniform_and_handles_mixed_shapes():
     assert prog_mix.shape == (1, 4, 2, 2)
     assert len(trace_mix.programs) == 2
     assert torch.isfinite(prog_mix).all()
+
+
+def test_bf16_unaligned_head_dim_and_dynamic_step_compile_zero_recompiles():
+    """Verify BF16 cross-attention with unaligned head_dim=5 and 0 shape recompiles."""
+    from torch._dynamo.testing import CompileCounter
+
+    torch.manual_seed(29)
+    # active_channels=20 (4 heads) gives head_dim=5 (unaligned, like 80//4=20).
+    cfg = ModelConfig(
+        num_colors=6,
+        rule_grid_size=3,
+        rule_channels=12,
+        meta_hidden_channels=4,
+        meta_steps=1,
+        meta_mlp_hidden=16,
+        support_steps=1,
+        active_channels=20,
+        color_channels=4,
+        color_update_every=1,
+        active_steps=2,
+        active_mlp_hidden=16,
+        use_diagonal_edges=True,
+        energy_rank=2,
+        local_edge_hidden=12,
+        firing_rate=1.0,
+        adaptation_rounds=1,
+        jitter_max_rounds=1,
+    )
+    tcfg = TrainConfig(
+        support_shots=2,
+        queries_per_episode=2,
+        batch_size=4,
+        hard_pixel_weight=0.25,
+        contrastive_weight=0.15,
+    )
+    model = CEMetaNCA(cfg)
+    cnt_coupled = CompileCounter()
+    cnt_supp = CompileCounter()
+    model.active_nca._step_coupled_det = torch.compile(
+        model.active_nca._step_coupled_det, backend=cnt_coupled, dynamic=True
+    )
+    model.support_encoder._supp_main_delta = torch.compile(
+        model.support_encoder._supp_main_delta, backend=cnt_supp, dynamic=True
+    )
+
+    gen = torch.Generator().manual_seed(5)
+    shapes = [
+        (3, 4, 6),
+        (2, 6, 4),
+        (4, 5, 5),
+        (1, 3, 7),
+        (5, 8, 4),
+        (2, 7, 3),
+        (3, 10, 10),
+    ]
+    warmed_counts: tuple[int, int] | None = None
+    for idx, (b, h, w) in enumerate(shapes):
+        sx = torch.randint(0, 6, (b, 2, h, w))
+        sy = torch.randint(0, 6, (b, 2, h, w))
+        qx = torch.randint(0, 6, (b, 2, h, w))
+        qy = torch.randint(0, 6, (b, 2, h, w))
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+            loss, _ = model(sx, sy, qx, qy, train_cfg=tcfg, generator=gen)
+        assert loss.dtype == torch.float32
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert all(
+            p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()
+        )
+        model.zero_grad(set_to_none=True)
+        if idx == 2:
+            warmed_counts = (cnt_coupled.frame_count, cnt_supp.frame_count)
+            assert warmed_counts[0] <= 2 and warmed_counts[1] <= 2
+        elif idx > 2:
+            # Zero recompilations on all subsequent arbitrary HxW, areas, and B=1!
+            assert (cnt_coupled.frame_count, cnt_supp.frame_count) == warmed_counts
+
+
+def test_train_model_fails_fast_on_non_finite_loss(tmp_path):
+    """Verify train_model raises RuntimeError immediately if loss becomes NaN."""
+    splits = {"train": ["r1"], "validation": ["r1"], "test": ["r1"]}
+    (tmp_path / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+    rdir = tmp_path / "rules" / "r1"
+    rdir.mkdir(parents=True)
+    np.savez(
+        rdir / "examples.npz",
+        inputs=np.zeros((4, 3, 3), dtype=np.uint8),
+        outputs=np.ones((4, 3, 3), dtype=np.uint8),
+    )
+    ds = load_rule_dataset(tmp_path, num_colors=3)
+    cfg = ProjectConfig(
+        model=ModelConfig(
+            num_colors=3,
+            rule_grid_size=2,
+            rule_channels=4,
+            meta_hidden_channels=2,
+            meta_steps=1,
+            meta_mlp_hidden=8,
+            support_steps=1,
+            active_channels=4,
+            active_steps=1,
+            active_mlp_hidden=8,
+            energy_rank=2,
+            local_edge_hidden=8,
+            adaptation_rounds=1,
+            jitter_max_rounds=1,
+        ),
+        solver=SolverConfig(relax_steps=1, gibbs_chains=1, gibbs_moves=2),
+        train=TrainConfig(
+            support_shots=1,
+            queries_per_episode=1,
+            batch_size=2,
+            epochs=1,
+            use_amp=False,
+        ),
+    )
+    bad_ckpt = tmp_path / "nan.pt"
+    bad_model = CEMetaNCA(cfg.model)
+    with torch.no_grad():
+        next(bad_model.parameters()).fill_(float("nan"))
+    torch.save({"epoch": 0, "step": 0, "model_state": bad_model.state_dict()}, bad_ckpt)
+
+    with pytest.raises(RuntimeError, match="Non-finite training loss"):
+        train_model(
+            ds,
+            cfg,
+            tmp_path / "out_nan",
+            device=torch.device("cpu"),
+            resume_from=bad_ckpt,
+        )

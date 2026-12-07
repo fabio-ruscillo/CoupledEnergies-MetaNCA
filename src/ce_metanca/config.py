@@ -112,6 +112,7 @@ class TrainConfig:
     support_shots: int = 1
     queries_per_episode: int = 4
     episodes_per_rule: int | None = None
+    one_scale_per_rule: bool = False
     permute_all_colors: bool = False
     dihedral_augment: bool = False
     batch_size: int = 32

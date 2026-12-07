@@ -7,7 +7,12 @@ import torch
 from torch import Tensor
 
 from .config import SolverConfig
-from .energy import EnergyPotentials, compute_energy, compute_fields
+from .energy import (
+    EnergyPotentials,
+    _energy_from_discrete_fields,
+    compute_energy,
+    compute_fields,
+)
 
 
 @dataclass
@@ -565,7 +570,7 @@ def solve_batch(
 
     for offset in range(0, moves + 1, block):
         costs = compute_fields(pot_m, grids)
-        energy = compute_energy(pot_m, grids)
+        energy = _energy_from_discrete_fields(pot_m, grids, costs)
         if margin is not None and offset >= solver_cfg.min_attempts:
             stopped |= (_margins(costs, grids) >= (scale_m * margin)[:, None]).all(
                 dim=1

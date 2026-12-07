@@ -16,7 +16,7 @@ From the repository root (`Coupled-Energy-MetaLearnNCA/`):
 pytest -v
 ```
 
-Expect **65 passing tests** in ~4 seconds on CPU with zero stdout noise. All tests generate small deterministic synthetic grids locally and require neither GPU hardware nor external dataset archives.
+Expect **68 passing tests** in ~9 seconds on CPU with zero stdout noise. All tests generate small deterministic synthetic grids locally and require neither GPU hardware nor external dataset archives.
 
 Optional coverage check:
 

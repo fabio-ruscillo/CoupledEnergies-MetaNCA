@@ -208,3 +208,43 @@ def test_multiscale_rectangular_and_multishape_npz_bucketing(tmp_path):
     assert (4, 4) in seen_shapes
     assert (10, 10) in seen_shapes
     assert (3, 5) in seen_shapes or (5, 3) in seen_shapes
+
+
+def test_one_scale_per_rule_samples_single_scale_per_epoch_and_rotates(tmp_path):
+    """Verify one_scale_per_rule draws 1 resolution per rule per epoch and rotates."""
+    splits = {"train": ["r_a", "r_b"], "validation": ["r_a"], "test": ["r_a"]}
+    (tmp_path / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+    for name in ("r_a", "r_b"):
+        rdir = tmp_path / "rules" / name
+        rdir.mkdir(parents=True)
+        np.savez(
+            rdir / "examples.npz",
+            inputs_0=np.zeros((8, 4, 4), dtype=np.uint8),
+            outputs_0=np.ones((8, 4, 4), dtype=np.uint8),
+            inputs_1=np.zeros((8, 4, 6), dtype=np.uint8),
+            outputs_1=np.ones((8, 4, 6), dtype=np.uint8),
+            inputs_2=np.zeros((8, 6, 6), dtype=np.uint8),
+            outputs_2=np.ones((8, 6, 6), dtype=np.uint8),
+        )
+
+    ds = load_rule_dataset(tmp_path, num_colors=5)
+    gen = torch.Generator().manual_seed(17)
+    visited_subbanks: set[str] = set()
+    for _ in range(12):
+        batches = sample_episodic_batches(
+            ds,
+            "train",
+            support_shots=2,
+            queries_per_episode=2,
+            batch_size=8,
+            generator=gen,
+            episodes_per_rule=1,
+            one_scale_per_rule=True,
+        )
+        epoch_rids = [rid for b in batches for rid in b.rule_ids]
+        assert len(epoch_rids) == 2
+        assert {r.split("@", 1)[0] for r in epoch_rids} == {"r_a", "r_b"}
+        visited_subbanks.update(epoch_rids)
+
+    # Across 12 epochs all 3 scales of at least one rule must be visited.
+    assert len(visited_subbanks) >= 5

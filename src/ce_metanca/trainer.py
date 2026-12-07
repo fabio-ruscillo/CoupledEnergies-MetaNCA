@@ -449,7 +449,6 @@ def train_model(
         else:
             print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
     if config.train.compile_model and device.type == "cuda":
-        # Allow compiled kernels across all multi-scale HxW and tail batch buckets.
         _dynamo.config.cache_size_limit = max(
             96, int(_dynamo.config.cache_size_limit)
         )
@@ -457,15 +456,21 @@ def train_model(
             _dynamo.config.accumulated_cache_size_limit = max(
                 512, int(_dynamo.config.accumulated_cache_size_limit)
             )
-        # Fuse recurrent stencil and linear NCA steps without DDP graph breaks.
-        compiled_active_colors: Any = torch.compile(
-            raw_model.active_nca.forward_with_colors
-        )
-        compiled_support: Any = torch.compile(raw_model.support_encoder)
-        compiled_meta: Any = torch.compile(raw_model.meta_nca)
-        raw_model.active_nca.forward_with_colors = compiled_active_colors
-        raw_model.support_encoder = compiled_support
-        raw_model.meta_nca = compiled_meta
+        # Compile single-step cellular blocks with dynamic=True (~20 ops vs 450
+        # unrolled ops) so all multi-scale resolutions compile once in ~20s.
+        anca = raw_model.active_nca
+        supp = raw_model.support_encoder
+        mnca = raw_model.meta_nca
+        c_coupled: Any = torch.compile(anca._step_coupled_det, dynamic=True)
+        c_main: Any = torch.compile(anca._step_main_det, dynamic=True)
+        c_supp_col: Any = torch.compile(supp._supp_color_delta, dynamic=True)
+        c_supp_main: Any = torch.compile(supp._supp_main_delta, dynamic=True)
+        c_meta: Any = torch.compile(mnca._meta_delta, dynamic=True)
+        anca._step_coupled_det = c_coupled
+        anca._step_main_det = c_main
+        supp._supp_color_delta = c_supp_col
+        supp._supp_main_delta = c_supp_main
+        mnca._meta_delta = c_meta
 
     model: torch.nn.Module = (
         DistributedDataParallel(
@@ -499,6 +504,7 @@ def train_model(
         batch_size=config.train.batch_size,
         episodes_per_rule=config.train.episodes_per_rule,
         adaptive_batch_area=config.train.adaptive_batch_area,
+        one_scale_per_rule=config.train.one_scale_per_rule,
     )
     steps_per_epoch = max(1, batches_per_epoch // world_size)
     total_steps = max(1, steps_per_epoch * config.train.epochs)
@@ -566,6 +572,7 @@ def train_model(
                     permute_all_colors=config.train.permute_all_colors,
                     dihedral_augment=config.train.dihedral_augment,
                     adaptive_batch_area=config.train.adaptive_batch_area,
+                    one_scale_per_rule=config.train.one_scale_per_rule,
                 )
                 usable = (
                     (len(batches) // world_size) * world_size
@@ -596,6 +603,11 @@ def train_model(
                             train_cfg=config.train,
                             generator=nca_gen,
                         )
+                    if not bool(torch.isfinite(loss).all()):
+                        raise RuntimeError(
+                            f"Non-finite training loss ({float(loss.item())}) "
+                            f"at epoch {epoch}, step {step}."
+                        )
                     if use_scaler:
                         scaler.scale(loss).backward()
                         scaler.unscale_(optimizer)
@@ -609,7 +621,10 @@ def train_model(
                         grad_norm = torch.nn.utils.clip_grad_norm_(
                             model.parameters(), config.train.grad_clip
                         )
-                        optimizer.step()
+                        if bool(torch.isfinite(grad_norm).all()):
+                            optimizer.step()
+                        else:
+                            optimizer.zero_grad(set_to_none=True)
 
                     stats["grad_norm"] = torch.as_tensor(
                         grad_norm, device=device, dtype=torch.float32

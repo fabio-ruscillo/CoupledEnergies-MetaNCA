@@ -133,8 +133,12 @@ class CellularUpdateBlock(nn.Module):
     ) -> Tensor:
         """Map perceived features [B, P, H, W] to bounded [-1, 1] residual deltas."""
         nhwc = perceived.permute(0, 2, 3, 1)
-        # Contractive soft-RMS norm (1-Lipschitz near 0, unit-RMS bounded at infinity).
-        normed = nhwc * torch.rsqrt(1.0 + nhwc.square().mean(dim=-1, keepdim=True))
+        # Compute soft-RMS norm denominator in FP32+ to prevent BF16 square overflow.
+        rms_dtype = torch.float64 if nhwc.dtype == torch.float64 else torch.float32
+        inv_rms = torch.rsqrt(
+            1.0 + nhwc.to(rms_dtype).square().mean(dim=-1, keepdim=True)
+        ).to(nhwc.dtype)
+        normed = nhwc * inv_rms
         hidden = F.relu(self.fc1(normed))
         if film is not None:
             gamma, beta = film.permute(0, 2, 3, 1).chunk(2, dim=-1)
@@ -173,6 +177,23 @@ def apply_stochastic_mask(
         dtype=delta.dtype,
     )
     return delta * torch.bernoulli(probs, generator=generator)
+
+
+def _exact_cross_attention(
+    queries: Tensor, keys: Tensor, values: Tensor
+) -> Tensor:
+    """Evaluate small-register cross-attention in FP32+ without BF16 SDPA NaNs."""
+    orig_dtype = queries.dtype
+    work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    scale = 1.0 / math.sqrt(queries.shape[-1])
+    with torch.amp.autocast(device_type=queries.device.type, enabled=False):
+        q = queries.to(work_dtype)
+        k = keys.to(work_dtype)
+        v = values.to(work_dtype)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+        weights = torch.softmax(scores, dim=-1)
+        out = torch.matmul(weights, v)
+    return out.to(orig_dtype)
 
 
 class SupportResidualEncoder(nn.Module):
@@ -243,6 +264,28 @@ class SupportResidualEncoder(nn.Module):
             "rule_coords", rule_coordinates(rule_grid_size), persistent=False
         )
 
+    def _supp_color_delta(self, z_col: Tensor, col_packed: Tensor) -> Tensor:
+        colors = self.num_colors
+        bs = z_col.shape[0] // colors
+        height, width = z_col.shape[-2], z_col.shape[-1]
+        z_view = z_col.view(bs, colors, self.color_channels, height, width)
+        c_stats = (
+            torch.cat(
+                (
+                    z_view.mean(dim=1, keepdim=True),
+                    z_view.amax(dim=1, keepdim=True),
+                ),
+                dim=2,
+            )
+            .expand(-1, colors, -1, -1, -1)
+            .reshape(bs * colors, 2 * self.color_channels, height, width)
+        )
+        c_in = torch.cat((self.color_perc(z_col), c_stats, col_packed), dim=1)
+        return self.color_update(c_in)
+
+    def _supp_main_delta(self, state: Tensor, packed: Tensor) -> Tensor:
+        return self.update(torch.cat((self.perception(state), packed), dim=1))
+
     def _encode_color_invariant(
         self,
         x_oh: Tensor,
@@ -267,15 +310,7 @@ class SupportResidualEncoder(nn.Module):
         z_col = F.relu(self.color_stem(col_packed))
         col_steps = min(4, max(2, self.support_steps // 2)) if self.support_steps else 0
         for _ in range(col_steps):
-            z_view = z_col.view(bs, colors, self.color_channels, height, width)
-            c_mean = (
-                z_view.mean(dim=1, keepdim=True).expand_as(z_view).reshape_as(z_col)
-            )
-            c_max = (
-                z_view.amax(dim=1, keepdim=True).expand_as(z_view).reshape_as(z_col)
-            )
-            c_in = torch.cat((self.color_perc(z_col), c_mean, c_max, col_packed), dim=1)
-            c_delta = self.color_update(c_in)
+            c_delta = self._supp_color_delta(z_col, col_packed)
             z_col = z_col + apply_stochastic_mask(
                 c_delta, self.firing_rate, training=self.training, generator=generator
             )
@@ -319,8 +354,7 @@ class SupportResidualEncoder(nn.Module):
         state = F.relu(self.stem(packed))
         for _ in range(self.support_steps):
             # Keep support grids and residuals clamped at every local cellular step.
-            perceived = torch.cat((self.perception(state), packed), dim=1)
-            delta = self.update(perceived)
+            delta = self._supp_main_delta(state, packed)
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )
@@ -353,7 +387,7 @@ class SupportResidualEncoder(nn.Module):
             .transpose(1, 2)
         )
 
-        attended = F.scaled_dot_product_attention(queries, keys, values)
+        attended = _exact_cross_attention(queries, keys, values)
         delta_a = (
             attended.transpose(1, 2)
             .reshape(
@@ -368,10 +402,15 @@ class SupportResidualEncoder(nn.Module):
 
         # Scale write strength by normalized residual norm so zero error stops edits.
         max_cell_norm = math.sqrt(2.0)
-        eta = (
-            (e_pl.norm(dim=-1) + e_init.norm(dim=-1)) / (2.0 * max_cell_norm)
+        norm_dtype = torch.float64 if e_pl.dtype == torch.float64 else torch.float32
+        eta_fp = (
+            (
+                torch.linalg.vector_norm(e_pl.to(norm_dtype), dim=-1)
+                + torch.linalg.vector_norm(e_init.to(norm_dtype), dim=-1)
+            )
+            / (2.0 * max_cell_norm)
         ).mean(dim=(-2, -1))
-        eta = eta.clamp(0.0, 1.0)
+        eta = eta_fp.clamp(0.0, 1.0).to(dtype)
 
         stimulus = (delta_a * eta[:, :, None, None, None]).mean(dim=1)
         return stimulus, eta
@@ -425,6 +464,9 @@ class MetaRuleNCA(nn.Module):
             dtype=dtype,
         )
 
+    def _meta_delta(self, state: Tensor, stimulus: Tensor) -> Tensor:
+        return self.update(self.perception(torch.cat((state, stimulus), dim=1)))
+
     def forward(
         self,
         rule_state: Tensor,
@@ -435,7 +477,7 @@ class MetaRuleNCA(nn.Module):
         """Evolve rule memory for N_meta steps driven by constant round stimulus."""
         state = rule_state
         for _ in range(self.steps):
-            delta = self.update(self.perception(torch.cat((state, stimulus), dim=1)))
+            delta = self._meta_delta(state, stimulus)
             state = state + apply_stochastic_mask(
                 delta, self.firing_rate, training=self.training, generator=generator
             )
@@ -491,7 +533,7 @@ class RuleCrossReader(nn.Module):
         queries = self.q_proj(self.norm(tokens))
         queries = queries.view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        attended = F.scaled_dot_product_attention(queries, keys, values)
+        attended = _exact_cross_attention(queries, keys, values)
         merged = attended.transpose(1, 2).reshape(batch, height * width, channels)
         out = self.out_proj(merged).transpose(1, 2)
         return out.view(batch, channels, height, width)
@@ -582,6 +624,84 @@ class ActiveGridNCA(nn.Module):
             dropout=dropout,
         )
 
+    def _color_delta(
+        self,
+        z_col: Tensor,
+        col_summary: Tensor,
+        state_plus_msg: Tensor,
+        msg: Tensor,
+        col_sensory: Tensor,
+    ) -> Tensor:
+        batch, _, height, width = col_summary.shape
+        # Pack [mean_c, max_c, h_ctx] once at [B, 3*C_col, H, W] before 10x broadcast.
+        shared_ctx = (
+            torch.cat((col_summary, self.h_to_col(state_plus_msg)), dim=1)
+            .unsqueeze(1)
+            .expand(-1, self.num_colors, -1, -1, -1)
+            .reshape(batch * self.num_colors, 3 * self.color_channels, height, width)
+        )
+        c_film = self.color_film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        c_in = torch.cat((self.color_perc(z_col), shared_ctx, col_sensory), dim=1)
+        return self.color_update(c_in, film=c_film)
+
+    def _summarize_colors(self, z_col: Tensor, batch: int) -> Tensor:
+        height, width = z_col.shape[-2], z_col.shape[-1]
+        z_view = z_col.view(
+            batch, self.num_colors, self.color_channels, height, width
+        )
+        return torch.cat((z_view.mean(dim=1), z_view.amax(dim=1)), dim=1)
+
+    def _main_delta(
+        self,
+        state_plus_msg: Tensor,
+        msg: Tensor,
+        sensory: Tensor,
+        col_summary: Tensor | None,
+    ) -> Tensor:
+        film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        if col_summary is not None:
+            perceived = torch.cat(
+                (self.perception(state_plus_msg), sensory, col_summary), dim=1
+            )
+        else:
+            perceived = torch.cat((self.perception(state_plus_msg), sensory), dim=1)
+        return msg + self.update(perceived, film=film)
+
+    def _step_coupled_det(
+        self,
+        state: Tensor,
+        z_col: Tensor,
+        col_summary: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        sensory: Tensor,
+        col_sensory: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        rate = self.firing_rate
+        msg = torch.tanh(self.cross_read.read_message(state, keys, values))
+        state_plus_msg = state + msg
+        c_delta = self._color_delta(
+            z_col, col_summary, state_plus_msg, msg, col_sensory
+        )
+        z_next = z_col + (c_delta if rate == 1.0 else c_delta * rate)
+        summary_next = self._summarize_colors(z_next, state.shape[0])
+        m_delta = self._main_delta(state_plus_msg, msg, sensory, summary_next)
+        state_next = state + (m_delta if rate == 1.0 else m_delta * rate)
+        return state_next, z_next, summary_next
+
+    def _step_main_det(
+        self,
+        state: Tensor,
+        col_summary: Tensor | None,
+        keys: Tensor,
+        values: Tensor,
+        sensory: Tensor,
+    ) -> Tensor:
+        rate = self.firing_rate
+        msg = torch.tanh(self.cross_read.read_message(state, keys, values))
+        m_delta = self._main_delta(state + msg, msg, sensory, col_summary)
+        return state + (m_delta if rate == 1.0 else m_delta * rate)
+
     def forward_with_colors(
         self,
         input_grids: Tensor,
@@ -615,61 +735,59 @@ class ActiveGridNCA(nn.Module):
             )
             col_sensory = torch.cat((x_col, coords_col), dim=1)
             z_col = F.relu(self.color_stem(col_sensory))
-            z_init = z_col.view(
-                batch, self.num_colors, self.color_channels, height, width
-            )
-            col_summary = torch.cat((z_init.mean(dim=1), z_init.amax(dim=1)), dim=1)
+            col_summary = self._summarize_colors(z_col, batch)
+
+        deterministic = self.firing_rate == 1.0 or not self.training
 
         for step_idx in range(self.steps):
-            # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
-            msg = torch.tanh(self.cross_read.read_message(state, keys, values))
-            if (
+            do_color = (
                 z_col is not None
                 and col_sensory is not None
+                and col_summary is not None
                 and step_idx % self.color_update_every == 0
-            ):
-                z_view = z_col.view(
-                    batch, self.num_colors, self.color_channels, height, width
-                )
-                m_c = z_view.mean(dim=1, keepdim=True)
-                a_c = z_view.amax(dim=1, keepdim=True)
-                c_mean = m_c.expand_as(z_view).reshape_as(z_col)
-                c_max = a_c.expand_as(z_view).reshape_as(z_col)
-                h_ctx = (
-                    self.h_to_col(state + msg)
-                    .unsqueeze(1)
-                    .expand(-1, self.num_colors, -1, -1, -1)
-                    .reshape_as(z_col)
-                )
-                c_film = self.color_film_proj(msg.permute(0, 2, 3, 1)).permute(
-                    0, 3, 1, 2
-                )
-                c_in = torch.cat(
-                    (self.color_perc(z_col), c_mean, c_max, h_ctx, col_sensory), dim=1
-                )
-                c_delta = self.color_update(c_in, film=c_film)
-                z_col = z_col + apply_stochastic_mask(
-                    c_delta,
+            )
+            if deterministic:
+                if do_color:
+                    assert z_col is not None and col_sensory is not None
+                    assert col_summary is not None
+                    state, z_col, col_summary = self._step_coupled_det(
+                        state,
+                        z_col,
+                        col_summary,
+                        keys,
+                        values,
+                        sensory,
+                        col_sensory,
+                    )
+                else:
+                    state = self._step_main_det(
+                        state, col_summary, keys, values, sensory
+                    )
+            else:
+                # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
+                msg = torch.tanh(self.cross_read.read_message(state, keys, values))
+                state_plus_msg = state + msg
+                if do_color:
+                    assert z_col is not None and col_sensory is not None
+                    assert col_summary is not None
+                    c_delta = self._color_delta(
+                        z_col, col_summary, state_plus_msg, msg, col_sensory
+                    )
+                    z_col = z_col + apply_stochastic_mask(
+                        c_delta,
+                        self.firing_rate,
+                        training=self.training,
+                        generator=generator,
+                    )
+                    col_summary = self._summarize_colors(z_col, batch)
+
+                delta = self._main_delta(state_plus_msg, msg, sensory, col_summary)
+                state = state + apply_stochastic_mask(
+                    delta,
                     self.firing_rate,
                     training=self.training,
                     generator=generator,
                 )
-                z_next = z_col.view(
-                    batch, self.num_colors, self.color_channels, height, width
-                )
-                col_summary = torch.cat((z_next.mean(dim=1), z_next.amax(dim=1)), dim=1)
-
-            film = self.film_proj(msg.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-            if col_summary is not None:
-                perceived = torch.cat(
-                    (self.perception(state + msg), sensory, col_summary), dim=1
-                )
-            else:
-                perceived = torch.cat((self.perception(state + msg), sensory), dim=1)
-            delta = msg + self.update(perceived, film=film)
-            state = state + apply_stochastic_mask(
-                delta, self.firing_rate, training=self.training, generator=generator
-            )
 
         flat_state = state.flatten(2).transpose(1, 2)
         if z_col is None:
