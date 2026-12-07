@@ -146,3 +146,65 @@ def test_permute_all_colors_permutes_zero_consistently_across_episode(tmp_path):
             q_out = batch.query_targets[ep, 0]
             assert torch.all(q_out[q_in == c0] == c1)
     assert seen_nonzero_bg
+
+
+def test_multiscale_rectangular_and_multishape_npz_bucketing(tmp_path):
+    """Verify rectangular and multi-shape rules bucket without spatial padding."""
+    splits = {
+        "train": ["r_rect", "r_multi", "r_big"],
+        "validation": ["r_rect", "r_multi"],
+        "test": ["r_big"],
+    }
+    (tmp_path / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+
+    # Rectangular 3x5 rule
+    d_rect = tmp_path / "rules" / "r_rect"
+    d_rect.mkdir(parents=True)
+    inp_r = np.zeros((8, 3, 5), dtype=np.uint8)
+    inp_r[:, 0, 0] = 3
+    np.savez(d_rect / "examples.npz", inputs=inp_r, outputs=(inp_r + 1) % 10)
+
+    # Multi-shape single rule directory: 4x4 and 3x5 sub-banks without pickle
+    d_multi = tmp_path / "rules" / "r_multi"
+    d_multi.mkdir(parents=True)
+    s0 = np.ones((8, 4, 4), dtype=np.uint8)
+    s1 = np.full((8, 3, 5), 2, dtype=np.uint8)
+    np.savez(
+        d_multi / "examples.npz",
+        inputs_0=s0,
+        outputs_0=s0 + 1,
+        inputs_1=s1,
+        outputs_1=s1 + 1,
+    )
+
+    # Larger 10x10 rule to check adaptive_batch_area scaling (area 100 vs ref 25 -> 1/4)
+    d_big = tmp_path / "rules" / "r_big"
+    d_big.mkdir(parents=True)
+    big = np.zeros((16, 10, 10), dtype=np.uint8)
+    np.savez(d_big / "examples.npz", inputs=big, outputs=big + 2)
+
+    dataset = load_rule_dataset(tmp_path, num_colors=10)
+    batches = sample_episodic_batches(
+        dataset,
+        "train",
+        support_shots=2,
+        queries_per_episode=2,
+        batch_size=4,
+        generator=torch.Generator().manual_seed(9),
+        augment=True,
+        permute_all_colors=True,
+        dihedral_augment=True,
+        adaptive_batch_area=25,
+    )
+    seen_shapes = set()
+    for batch in batches:
+        h, w = batch.support_inputs.shape[-2:]
+        seen_shapes.add((h, w))
+        assert batch.query_inputs.shape[-2:] == (h, w)
+        if h * w == 100:
+            # Area 100 with ref 25 scales batch_size=4 down to eff_bs=1.
+            assert batch.support_inputs.shape[0] == 1
+    # 3x5 rotated under D4 yields (3, 5) and (5, 3) buckets plus (4, 4) and (10, 10).
+    assert (4, 4) in seen_shapes
+    assert (10, 10) in seen_shapes
+    assert (3, 5) in seen_shapes or (5, 3) in seen_shapes

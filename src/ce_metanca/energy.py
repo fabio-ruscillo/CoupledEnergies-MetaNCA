@@ -18,17 +18,22 @@ class EnergyPotentials:
     q: Tensor
     height: int
     width: int
+    edge_dr: Tensor | None = None
+    edge_dl: Tensor | None = None
 
     def slice_item(self, index: int) -> "EnergyPotentials":
         """Extract a single-query EnergyPotentials view with batch size 1."""
+        sl = slice(index, index + 1)
         return EnergyPotentials(
-            unary=self.unary[index : index + 1],
-            edge_right=self.edge_right[index : index + 1],
-            edge_down=self.edge_down[index : index + 1],
-            p=self.p[index : index + 1],
-            q=self.q[index : index + 1],
+            unary=self.unary[sl],
+            edge_right=self.edge_right[sl],
+            edge_down=self.edge_down[sl],
+            p=self.p[sl],
+            q=self.q[sl],
             height=self.height,
             width=self.width,
+            edge_dr=self.edge_dr[sl] if self.edge_dr is not None else None,
+            edge_dl=self.edge_dl[sl] if self.edge_dl is not None else None,
         )
 
 
@@ -54,22 +59,27 @@ class HybridEnergyHeads(nn.Module):
         edge_rank: int = 4,
         local_hidden: int = 64,
         copy_bias_init: float = 1.0,
+        use_diagonal_edges: bool = False,
     ) -> None:
         super().__init__()
         self.color_channels = color_channels
         self.num_colors = num_colors
         self.energy_rank = energy_rank
         self.edge_rank = edge_rank
+        self.use_diagonal_edges = use_diagonal_edges
 
         self.unary_head = nn.Linear(active_channels, num_colors)
         self.copy_gate = nn.Linear(active_channels, 1)
         # Positive initial copy-well bias starts grids near identity before editing.
         nn.init.constant_(self.copy_gate.bias, copy_bias_init)
 
-        # Each 4-neighbor edge predicts Potts agreement, input-edge copy, and low-rank.
+        # Each neighbor edge predicts Potts agreement, input-edge copy, and low-rank.
         edge_out = 2 + 2 * num_colors * edge_rank
         self.right_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
         self.down_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
+        if use_diagonal_edges:
+            self.dr_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
+            self.dl_edge_mlp = _make_edge_mlp(active_channels, local_hidden, edge_out)
         self.global_pq = nn.Linear(active_channels, 2 * num_colors * energy_rank)
 
         if color_channels > 0:
@@ -83,6 +93,9 @@ class HybridEnergyHeads(nn.Module):
             )
             self.col_edge_r = nn.Linear(pair_dim, 2 * edge_rank)
             self.col_edge_d = nn.Linear(pair_dim, 2 * edge_rank)
+            if use_diagonal_edges:
+                self.col_edge_dr = nn.Linear(pair_dim, 2 * edge_rank)
+                self.col_edge_dl = nn.Linear(pair_dim, 2 * edge_rank)
             self.col_pq = nn.Linear(pair_dim, 2 * energy_rank)
 
         self.register_buffer("color_eye", torch.eye(num_colors), persistent=False)
@@ -182,6 +195,34 @@ class HybridEnergyHeads(nn.Module):
                 col_b=col_grid[:, 1:, :] if col_grid is not None else None,
             )
 
+            edge_dr: Tensor | None = None
+            edge_dl: Tensor | None = None
+            if self.use_diagonal_edges:
+                edge_dr = self._eval_edges(
+                    self.dr_edge_mlp,
+                    h_grid[:, :-1, :-1],
+                    h_grid[:, 1:, 1:],
+                    x_oh_grid[:, :-1, :-1],
+                    x_oh_grid[:, 1:, 1:],
+                    height - 1,
+                    width - 1,
+                    col_edge_proj=self.col_edge_dr if col_grid is not None else None,
+                    col_a=col_grid[:, :-1, :-1] if col_grid is not None else None,
+                    col_b=col_grid[:, 1:, 1:] if col_grid is not None else None,
+                )
+                edge_dl = self._eval_edges(
+                    self.dl_edge_mlp,
+                    h_grid[:, :-1, 1:],
+                    h_grid[:, 1:, :-1],
+                    x_oh_grid[:, :-1, 1:],
+                    x_oh_grid[:, 1:, :-1],
+                    height - 1,
+                    width - 1,
+                    col_edge_proj=self.col_edge_dl if col_grid is not None else None,
+                    col_a=col_grid[:, :-1, 1:] if col_grid is not None else None,
+                    col_b=col_grid[:, 1:, :-1] if col_grid is not None else None,
+                )
+
             # Intensive 1/sqrt(N*r) scaling keeps all-to-all global fields O(1)/site.
             pq_scale = max(1, sites * self.energy_rank) ** 0.5
             raw_pq = self.global_pq(h_work).view(
@@ -203,6 +244,8 @@ class HybridEnergyHeads(nn.Module):
             q=q,
             height=height,
             width=width,
+            edge_dr=edge_dr,
+            edge_dl=edge_dl,
         )
 
 
@@ -232,6 +275,17 @@ def _compute_discrete_fields(potentials: EnergyPotentials, z_flat: Tensor) -> Te
         local[:, :-1, :] += potentials.edge_down.gather(-1, idx_d).squeeze(-1)
         idx_u = z_grid[:, :-1, :, None, None].expand(-1, -1, -1, 1, num_colors)
         local[:, 1:, :] += potentials.edge_down.gather(-2, idx_u).squeeze(-2)
+    if height > 1 and width > 1:
+        if potentials.edge_dr is not None:
+            idx_br = z_grid[:, 1:, 1:, None, None].expand(-1, -1, -1, num_colors, 1)
+            local[:, :-1, :-1] += potentials.edge_dr.gather(-1, idx_br).squeeze(-1)
+            idx_tl = z_grid[:, :-1, :-1, None, None].expand(-1, -1, -1, 1, num_colors)
+            local[:, 1:, 1:] += potentials.edge_dr.gather(-2, idx_tl).squeeze(-2)
+        if potentials.edge_dl is not None:
+            idx_bl = z_grid[:, 1:, :-1, None, None].expand(-1, -1, -1, num_colors, 1)
+            local[:, :-1, 1:] += potentials.edge_dl.gather(-1, idx_bl).squeeze(-1)
+            idx_tr = z_grid[:, :-1, 1:, None, None].expand(-1, -1, -1, 1, num_colors)
+            local[:, 1:, :-1] += potentials.edge_dl.gather(-2, idx_tr).squeeze(-2)
 
     rank = potentials.p.shape[-1]
     z_idx = z_flat.long()[:, :, None, None].expand(-1, -1, 1, rank)
@@ -275,6 +329,22 @@ def compute_fields(potentials: EnergyPotentials, state: Tensor) -> Tensor:
             "brcu,brcuv->brcv", b_grid[:, :-1, :], potentials.edge_down
         )
 
+    if height > 1 and width > 1:
+        if potentials.edge_dr is not None:
+            local[:, :-1, :-1] += torch.einsum(
+                "brcuv,brcv->brcu", potentials.edge_dr, b_grid[:, 1:, 1:]
+            )
+            local[:, 1:, 1:] += torch.einsum(
+                "brcu,brcuv->brcv", b_grid[:, :-1, :-1], potentials.edge_dr
+            )
+        if potentials.edge_dl is not None:
+            local[:, :-1, 1:] += torch.einsum(
+                "brcuv,brcv->brcu", potentials.edge_dl, b_grid[:, 1:, :-1]
+            )
+            local[:, 1:, :-1] += torch.einsum(
+                "brcu,brcuv->brcv", b_grid[:, :-1, 1:], potentials.edge_dl
+            )
+
     # Subtract each site's own factor contribution so self-interactions vanish.
     active_p = torch.einsum("bnc,bncr->bnr", beliefs, potentials.p)
     active_q = torch.einsum("bnc,bncr->bnr", beliefs, potentials.q)
@@ -314,6 +384,21 @@ def compute_energy(potentials: EnergyPotentials, state: Tensor) -> Tensor:
             potentials.edge_down,
             b_grid[:, 1:, :],
         )
+    if height > 1 and width > 1:
+        if potentials.edge_dr is not None:
+            local_term = local_term + torch.einsum(
+                "brcu,brcuv,brcv->b",
+                b_grid[:, :-1, :-1],
+                potentials.edge_dr,
+                b_grid[:, 1:, 1:],
+            )
+        if potentials.edge_dl is not None:
+            local_term = local_term + torch.einsum(
+                "brcu,brcuv,brcv->b",
+                b_grid[:, :-1, 1:],
+                potentials.edge_dl,
+                b_grid[:, 1:, :-1],
+            )
 
     active_p = torch.einsum("bnc,bncr->bnr", beliefs, potentials.p)
     active_q = torch.einsum("bnc,bncr->bnr", beliefs, potentials.q)
@@ -332,12 +417,18 @@ def free_energy(potentials: EnergyPotentials, beliefs: Tensor, beta: float) -> T
 
 
 def fixed_margin_cross_entropy(
-    logits: Tensor, targets: Tensor, *, weights: Tensor | None = None
+    logits: Tensor,
+    targets: Tensor,
+    *,
+    weights: Tensor | None = None,
+    hard_pixel_weight: float = 0.0,
+    hard_topk: int = 4,
 ) -> Tensor:
-    """Compute CE via softplus(-margin) to eliminate Softmax Collapse & Slingshot.
+    """Compute CE via softplus(-margin) with optional worst-site top-k focus.
 
     Follows Barron et al. (2026): excluding the target class from logsumexp keeps
     target gradients exact across FP32 and BF16 even at high confidence margins.
+    Blending in top-k hardest pixels per grid directly targets exact-grid completion.
     """
     work_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
     logits_fp = logits.to(work_dtype)
@@ -350,9 +441,18 @@ def fixed_margin_cross_entropy(
     margin = -torch.logsumexp(others, dim=-1)
     per_site = F.softplus(-margin)
     if weights is None:
-        return per_site.mean()
-    flat_w = weights.reshape(-1).to(work_dtype)
-    return (per_site * flat_w).sum() / flat_w.sum().clamp_min(1e-12)
+        mean_loss = per_site.mean()
+    else:
+        flat_w = weights.reshape(-1).to(work_dtype)
+        mean_loss = (per_site * flat_w).sum() / flat_w.sum().clamp_min(1e-12)
+
+    if hard_pixel_weight <= 0.0 or logits_fp.dim() < 3:
+        return mean_loss
+    batch, sites, _ = logits_fp.shape
+    site_grid = per_site.view(batch, sites)
+    k = min(max(1, hard_topk), sites)
+    hard_loss = site_grid.topk(k, dim=-1).values.mean()
+    return (1.0 - hard_pixel_weight) * mean_loss + hard_pixel_weight * hard_loss
 
 
 def funnel_pseudolikelihood_loss(
@@ -368,10 +468,12 @@ def funnel_pseudolikelihood_loss(
     traj_beta: float = 2.0,
     traj_eta: float = 0.5,
     changed_pixel_weight: float = 1.0,
+    hard_pixel_weight: float = 0.0,
+    contrastive_weight: float = 0.0,
     energy_reg: float = 1e-4,
     generator: torch.Generator | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
-    """Combine clean PL, bridge PL, and differentiable Hopfield trajectory loss."""
+    """Combine clean PL, bridge PL, Hopfield trajectory, and contrastive energy loss."""
     flat_input = input_grids.long().flatten(1)
     flat_target = target_grids.long().flatten(1)
 
@@ -386,7 +488,10 @@ def funnel_pseudolikelihood_loss(
 
     clean_fields = compute_fields(potentials, flat_target)
     clean_loss = fixed_margin_cross_entropy(
-        -clean_fields, flat_target, weights=pixel_weights
+        -clean_fields,
+        flat_target,
+        weights=pixel_weights,
+        hard_pixel_weight=hard_pixel_weight,
     )
     pl_exact = (clean_fields.argmin(dim=-1) == flat_target).all(dim=-1).float().mean()
 
@@ -401,17 +506,24 @@ def funnel_pseudolikelihood_loss(
         bridge_state = torch.where(keep_input, flat_input, flat_target)
         bridge_fields = compute_fields(potentials, bridge_state)
         bridge_loss = fixed_margin_cross_entropy(
-            -bridge_fields, flat_target, weights=pixel_weights
+            -bridge_fields,
+            flat_target,
+            weights=pixel_weights,
+            hard_pixel_weight=hard_pixel_weight,
         )
     else:
         bridge_loss = clean_loss.new_zeros(())
 
+    contrast_loss = clean_loss.new_zeros(())
     if traj_weight > 0.0 and traj_steps > 0:
         # Differentiable RMS scale (no detach) keeps zero radial drift (Euler's law)
         # while init_loss directly removes metastable Potts traps at X_q.
         d0 = compute_fields(potentials, flat_input)
         init_loss = fixed_margin_cross_entropy(
-            -d0, flat_target, weights=pixel_weights
+            -d0,
+            flat_target,
+            weights=pixel_weights,
+            hard_pixel_weight=hard_pixel_weight,
         )
         centered = d0 - d0.mean(dim=-1, keepdim=True)
         scale = (centered.square().mean(dim=(1, 2), keepdim=True) + 1e-4).sqrt()
@@ -422,12 +534,33 @@ def funnel_pseudolikelihood_loss(
             v = (1.0 - traj_eta) * v - traj_eta * (d_cont / scale)
         traj_logits = (2.0 * traj_beta) * v
         hop_loss = fixed_margin_cross_entropy(
-            traj_logits, flat_target, weights=pixel_weights
+            traj_logits,
+            flat_target,
+            weights=pixel_weights,
+            hard_pixel_weight=hard_pixel_weight,
         )
         traj_loss = 0.5 * (init_loss + hop_loss)
-        traj_exact = (
-            (traj_logits.argmax(dim=-1) == flat_target).all(dim=-1).float().mean()
-        )
+        z_hard = traj_logits.argmax(dim=-1).detach()
+        traj_exact = (z_hard == flat_target).all(dim=-1).float().mean()
+
+        if contrastive_weight > 0.0:
+            # Scale-invariant global energy ranking forces E(Y_q) < E(Z_hard), E(X_q).
+            sites_f = float(max(1, flat_target.shape[1]))
+            norm_s = sites_f * scale.squeeze(-1).squeeze(-1)
+            e_true = compute_energy(potentials, flat_target)
+            e_hard = compute_energy(potentials, z_hard)
+            e_init = compute_energy(potentials, flat_input)
+            ham_hard = (z_hard != flat_target).to(e_true.dtype).mean(dim=-1)
+            ham_init = (flat_input != flat_target).to(e_true.dtype).mean(dim=-1)
+            gap_hard = (e_true - e_hard) / norm_s + 0.5 * ham_hard
+            gap_init = (e_true - e_init) / norm_s + 0.5 * ham_init
+            c_hard = torch.where(
+                ham_hard > 0.0, F.softplus(gap_hard), torch.zeros_like(gap_hard)
+            )
+            c_init = torch.where(
+                ham_init > 0.0, F.softplus(gap_init), torch.zeros_like(gap_init)
+            )
+            contrast_loss = 0.5 * (c_hard.mean() + c_init.mean())
     else:
         traj_loss = clean_loss.new_zeros(())
         traj_exact = clean_loss.new_zeros(())
@@ -441,18 +574,24 @@ def funnel_pseudolikelihood_loss(
         reg = reg + potentials.edge_right.square().mean()
     if potentials.edge_down.numel() > 0:
         reg = reg + potentials.edge_down.square().mean()
+    if potentials.edge_dr is not None and potentials.edge_dr.numel() > 0:
+        reg = reg + potentials.edge_dr.square().mean()
+    if potentials.edge_dl is not None and potentials.edge_dl.numel() > 0:
+        reg = reg + potentials.edge_dl.square().mean()
 
     clean_weight = 1.0 - bridge_weight - traj_weight
     total = (
         clean_weight * clean_loss
         + bridge_weight * bridge_loss
         + traj_weight * traj_loss
+        + contrastive_weight * contrast_loss
         + energy_reg * reg
     )
     stats = {
         "clean_pl": clean_loss.detach(),
         "bridge_pl": bridge_loss.detach(),
         "traj_pl": traj_loss.detach(),
+        "contrast_pl": contrast_loss.detach(),
         "energy_reg": reg.detach(),
         "pl_exact": pl_exact.detach(),
         "traj_exact": traj_exact.detach(),

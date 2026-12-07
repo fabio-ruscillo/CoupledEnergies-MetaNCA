@@ -47,6 +47,16 @@ def _broadcast_potentials(
         q=potentials.q.expand(chains, -1, -1, -1),
         height=potentials.height,
         width=potentials.width,
+        edge_dr=(
+            potentials.edge_dr.expand(chains, -1, -1, -1, -1)
+            if potentials.edge_dr is not None
+            else None
+        ),
+        edge_dl=(
+            potentials.edge_dl.expand(chains, -1, -1, -1, -1)
+            if potentials.edge_dl is not None
+            else None
+        ),
     )
 
 
@@ -133,6 +143,39 @@ def _apply_single_site_delta(
         costs[b, (r - 1) * width + c] += (
             e_d[r - 1, c, :, new_colors[b]] - e_d[r - 1, c, :, old_colors[b]]
         )
+
+    if height > 1 and width > 1:
+        if potentials.edge_dr is not None:
+            e_dr = potentials.edge_dr[0]
+            has_br = moved & (rows + 1 < height) & (cols + 1 < width)
+            b = chain_idx[has_br]
+            r, c = rows[has_br], cols[has_br]
+            costs[b, (r + 1) * width + c + 1] += (
+                e_dr[r, c, new_colors[b], :] - e_dr[r, c, old_colors[b], :]
+            )
+            has_tl = moved & (rows > 0) & (cols > 0)
+            b = chain_idx[has_tl]
+            r, c = rows[has_tl], cols[has_tl]
+            costs[b, (r - 1) * width + c - 1] += (
+                e_dr[r - 1, c - 1, :, new_colors[b]]
+                - e_dr[r - 1, c - 1, :, old_colors[b]]
+            )
+        if potentials.edge_dl is not None:
+            e_dl = potentials.edge_dl[0]
+            has_bl = moved & (rows + 1 < height) & (cols > 0)
+            b = chain_idx[has_bl]
+            r, c = rows[has_bl], cols[has_bl]
+            costs[b, (r + 1) * width + c - 1] += (
+                e_dl[r, c - 1, new_colors[b], :]
+                - e_dl[r, c - 1, old_colors[b], :]
+            )
+            has_tr = moved & (rows > 0) & (cols + 1 < width)
+            b = chain_idx[has_tr]
+            r, c = rows[has_tr], cols[has_tr]
+            costs[b, (r - 1) * width + c + 1] += (
+                e_dl[r - 1, c, :, new_colors[b]]
+                - e_dl[r - 1, c, :, old_colors[b]]
+            )
 
 
 @torch.no_grad()
@@ -366,6 +409,16 @@ def _repeat_potentials(potentials: EnergyPotentials, repeats: int) -> EnergyPote
         q=potentials.q.repeat_interleave(repeats, dim=0),
         height=potentials.height,
         width=potentials.width,
+        edge_dr=(
+            potentials.edge_dr.repeat_interleave(repeats, dim=0)
+            if potentials.edge_dr is not None
+            else None
+        ),
+        edge_dl=(
+            potentials.edge_dl.repeat_interleave(repeats, dim=0)
+            if potentials.edge_dl is not None
+            else None
+        ),
     )
 
 
@@ -422,6 +475,34 @@ def _apply_batch_site_delta(
             potentials.edge_down[m, r - 1, c, :, new_colors[m]]
             - potentials.edge_down[m, r - 1, c, :, old_colors[m]]
         )
+
+    if height > 1 and width > 1:
+        if potentials.edge_dr is not None:
+            has_br = moved & (rows + 1 < height) & (cols + 1 < width)
+            m, r, c = m_idx[has_br], rows[has_br], cols[has_br]
+            costs[m, (r + 1) * width + c + 1] += (
+                potentials.edge_dr[m, r, c, new_colors[m], :]
+                - potentials.edge_dr[m, r, c, old_colors[m], :]
+            )
+            has_tl = moved & (rows > 0) & (cols > 0)
+            m, r, c = m_idx[has_tl], rows[has_tl], cols[has_tl]
+            costs[m, (r - 1) * width + c - 1] += (
+                potentials.edge_dr[m, r - 1, c - 1, :, new_colors[m]]
+                - potentials.edge_dr[m, r - 1, c - 1, :, old_colors[m]]
+            )
+        if potentials.edge_dl is not None:
+            has_bl = moved & (rows + 1 < height) & (cols > 0)
+            m, r, c = m_idx[has_bl], rows[has_bl], cols[has_bl]
+            costs[m, (r + 1) * width + c - 1] += (
+                potentials.edge_dl[m, r, c - 1, new_colors[m], :]
+                - potentials.edge_dl[m, r, c - 1, old_colors[m], :]
+            )
+            has_tr = moved & (rows > 0) & (cols + 1 < width)
+            m, r, c = m_idx[has_tr], rows[has_tr], cols[has_tr]
+            costs[m, (r - 1) * width + c + 1] += (
+                potentials.edge_dl[m, r - 1, c, :, new_colors[m]]
+                - potentials.edge_dl[m, r - 1, c, :, old_colors[m]]
+            )
 
 
 @torch.no_grad()

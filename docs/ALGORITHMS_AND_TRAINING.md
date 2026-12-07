@@ -31,9 +31,11 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `meta_mlp_hidden` | `128` | Hidden width of the Meta-NCA `1x1` MLP |
 | `active_channels` | `32` | Query Active-NCA latent state channels (must be even) |
 | `color_channels` | `0` | Optional shared per-color `3x3` cellular channels ($S_{10}$ symmetry) |
+| `color_update_every` | `2` | Step stride for coupled per-color `3x3` updates (`1` updates every step) |
 | `active_steps` | `12` | Recurrent steps of Active-NCA per input |
 | `active_mlp_hidden` | `64` | Hidden width of the Active-NCA `1x1` MLP |
 | `use_dilated_laplacian` | `False` | Optional `d=2` Laplacian filter (disabled by default for pure `3x3` locality) |
+| `use_diagonal_edges` | `False` | Enable 8-neighbor (`↘`, `↙`) local pairwise energy tables |
 | `energy_rank` | `8` | Rank $r$ of global symmetric factors $P_i, Q_i$ |
 | `edge_rank` | `4` | Rank $r_e$ of the directional low-rank 4-neighbor edge residual |
 | `local_edge_hidden` | `64` | Hidden width of 4-neighbor edge MLPs |
@@ -64,7 +66,9 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `queries_per_episode` | `4` | Disjoint query pairs $m$ per episode |
 | `episodes_per_rule` | `None` | Optional cap on sampled episodes per rule per epoch (`None` uses full bank) |
 | `permute_all_colors` | `False` | Permute all 10 colors `0..9` (including `0`) identically across an episode |
+| `dihedral_augment` | `False` | Full 8-fold $D_4$ spatial augmentation (`rot90` + mirror reflection) |
 | `batch_size` | `32` | Parallel episodes per optimizer step |
+| `adaptive_batch_area` | `None` | Reference grid area $H \cdot W$ above which `batch_size` scales inversely |
 | `epochs` | `200` | Training meta-epochs |
 | `lr` / `min_lr` | `2e-3` / `1e-4` | Peak and asymptotic AdamW learning rates |
 | `lr_schedule` | `"cosine"` | Learning-rate decay curve (`"cosine"` or horizon-free `"inv_sqrt"`) |
@@ -78,6 +82,8 @@ To collect rich scientific telemetry without slowing down GPU training:
 | `traj_steps` | `2` | Unrolled Hopfield relaxation steps in training trajectory loss |
 | `traj_beta` / `traj_eta` | `2.0` / `0.5` | Inverse temperature and Euler step for training trajectory rollout |
 | `changed_pixel_weight` | `1.0` | Relative loss weight on edited pixels ($Y_q \neq X_q$) |
+| `hard_pixel_weight` | `0.0` | Blend weight `[0, 1]` on top-4 hardest pixels per grid for exact-grid focus |
+| `contrastive_weight` | `0.0` | Scale-invariant global energy margin weight enforcing $E(Y_q) < E(Z_{\text{hard}})$ |
 | `energy_reg` | `1e-4` | L2 regularization weight on energy potentials |
 | `support_loss_weight` | `0.1` | Support consistency loss weight |
 | `eval_every` | `10` | Validation cadence in epochs |

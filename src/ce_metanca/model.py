@@ -1,5 +1,6 @@
 """End-to-end CE-MetaNCA model coupling Meta-NCA, Active-NCA, and Hybrid Energies."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -43,6 +44,8 @@ def _slice_potentials(pot: EnergyPotentials, sl: slice) -> EnergyPotentials:
         q=pot.q[sl],
         height=pot.height,
         width=pot.width,
+        edge_dr=pot.edge_dr[sl] if pot.edge_dr is not None else None,
+        edge_dl=pot.edge_dl[sl] if pot.edge_dl is not None else None,
     )
 
 
@@ -56,6 +59,7 @@ class CEMetaNCA(nn.Module):
             num_colors=config.num_colors,
             active_channels=config.active_channels,
             color_channels=config.color_channels,
+            color_update_every=config.color_update_every,
             rule_channels=config.rule_channels,
             rule_grid_size=config.rule_grid_size,
             steps=config.active_steps,
@@ -72,6 +76,7 @@ class CEMetaNCA(nn.Module):
             edge_rank=config.edge_rank,
             local_hidden=config.local_edge_hidden,
             copy_bias_init=config.copy_bias_init,
+            use_diagonal_edges=config.use_diagonal_edges,
         )
         self.support_encoder = SupportResidualEncoder(
             num_colors=config.num_colors,
@@ -198,6 +203,50 @@ class CEMetaNCA(nn.Module):
 
         return programs[-1], AdaptationTrace(tuple(programs), tuple(gates))
 
+    def adapt_rule_heterogeneous(
+        self,
+        supports: Sequence[tuple[Tensor, Tensor]],
+        *,
+        rounds: int | None = None,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, AdaptationTrace]:
+        """Adapt rule memory on supports with arbitrary per-shot (H_s, W_s) shapes."""
+        if not supports:
+            raise ValueError("supports must contain at least one (X_s, Y_s) pair.")
+        if rounds is not None and rounds < 0:
+            raise ValueError("rounds must be nonnegative.")
+        total_rounds = self.config.adaptation_rounds if rounds is None else rounds
+        param_dtype = next(self.parameters()).dtype
+        device = supports[0][0].device
+        rule_state = self.meta_nca.initial_state(1, device=device, dtype=param_dtype)
+        if total_rounds == 0:
+            return rule_state[:, : self.config.rule_channels], AdaptationTrace((), ())
+
+        programs: list[Tensor] = []
+        gates: list[Tensor] = []
+        for _ in range(total_rounds):
+            cur_program = rule_state[:, : self.config.rule_channels]
+            stim_parts: list[Tensor] = []
+            eta_parts: list[Tensor] = []
+            for sx_g, sy_g in supports:
+                sx_b = sx_g.unsqueeze(0).unsqueeze(0)
+                sy_b = sy_g.unsqueeze(0).unsqueeze(0)
+                e_pl, e_init, _ = self._support_residuals(
+                    sx_b, sy_b, cur_program, generator=generator
+                )
+                stim_b, eta_b = self.support_encoder(
+                    rule_state, sx_b, sy_b, e_pl, e_init, generator=generator
+                )
+                stim_parts.append(stim_b)
+                eta_parts.append(eta_b)
+            stimulus = torch.stack(stim_parts, dim=0).mean(dim=0)
+            eta = torch.cat(eta_parts, dim=1)
+            rule_state = self.meta_nca(rule_state, stimulus, generator=generator)
+            programs.append(rule_state[:, : self.config.rule_channels])
+            gates.append(eta.detach())
+
+        return programs[-1], AdaptationTrace(tuple(programs), tuple(gates))
+
     def forward(
         self,
         support_inputs: Tensor,
@@ -303,6 +352,8 @@ class CEMetaNCA(nn.Module):
                 traj_beta=train_cfg.traj_beta,
                 traj_eta=train_cfg.traj_eta,
                 changed_pixel_weight=train_cfg.changed_pixel_weight,
+                hard_pixel_weight=train_cfg.hard_pixel_weight,
+                contrastive_weight=train_cfg.contrastive_weight,
                 energy_reg=train_cfg.energy_reg,
                 generator=generator,
             )
@@ -329,6 +380,8 @@ class CEMetaNCA(nn.Module):
                 traj_beta=train_cfg.traj_beta,
                 traj_eta=train_cfg.traj_eta,
                 changed_pixel_weight=train_cfg.changed_pixel_weight,
+                hard_pixel_weight=train_cfg.hard_pixel_weight,
+                contrastive_weight=train_cfg.contrastive_weight,
                 energy_reg=train_cfg.energy_reg,
                 generator=generator,
             )
@@ -342,6 +395,7 @@ class CEMetaNCA(nn.Module):
             "clean_pl": last_stats["clean_pl"],
             "bridge_pl": last_stats["bridge_pl"],
             "traj_pl": last_stats["traj_pl"],
+            "contrast_pl": last_stats["contrast_pl"],
             "energy_reg": last_stats["energy_reg"],
             "pl_exact": last_stats["pl_exact"],
             "traj_exact": last_stats["traj_exact"],

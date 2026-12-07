@@ -19,9 +19,11 @@ class ModelConfig:
     support_steps: int = 6
     active_channels: int = 32
     color_channels: int = 0
+    color_update_every: int = 2
     active_steps: int = 12
     active_mlp_hidden: int = 64
     use_dilated_laplacian: bool = False
+    use_diagonal_edges: bool = False
     energy_rank: int = 8
     edge_rank: int = 4
     local_edge_hidden: int = 64
@@ -40,6 +42,7 @@ class ModelConfig:
             "meta_steps",
             "meta_mlp_hidden",
             "active_channels",
+            "color_update_every",
             "active_steps",
             "active_mlp_hidden",
             "energy_rank",
@@ -110,7 +113,9 @@ class TrainConfig:
     queries_per_episode: int = 4
     episodes_per_rule: int | None = None
     permute_all_colors: bool = False
+    dihedral_augment: bool = False
     batch_size: int = 32
+    adaptive_batch_area: int | None = None
     epochs: int = 200
     lr: float = 2e-3
     min_lr: float = 1e-4
@@ -127,6 +132,8 @@ class TrainConfig:
     traj_beta: float = 2.0
     traj_eta: float = 0.5
     changed_pixel_weight: float = 1.0
+    hard_pixel_weight: float = 0.0
+    contrastive_weight: float = 0.0
     energy_reg: float = 1e-4
     support_loss_weight: float = 0.0
     eval_every: int = 10
@@ -166,6 +173,15 @@ class TrainConfig:
             raise ValueError("Require 0 <= bridge_min_rate <= bridge_max_rate <= 1.")
         if self.energy_reg < 0.0 or self.support_loss_weight < 0.0:
             raise ValueError("Regularization weights must be nonnegative.")
+        if not (0.0 <= self.hard_pixel_weight <= 1.0):
+            raise ValueError("hard_pixel_weight must lie in [0, 1].")
+        if self.contrastive_weight < 0.0:
+            raise ValueError("contrastive_weight must be nonnegative.")
+        if (
+            self.adaptive_batch_area is not None
+            and self.adaptive_batch_area < 1
+        ):
+            raise ValueError("adaptive_batch_area must be None or at least 1.")
         if (
             not isfinite(self.changed_pixel_weight)
             or self.changed_pixel_weight <= 0.0

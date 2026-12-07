@@ -509,6 +509,7 @@ class ActiveGridNCA(nn.Module):
         num_colors: int = 10,
         active_channels: int = 32,
         color_channels: int = 0,
+        color_update_every: int = 2,
         rule_channels: int = 24,
         rule_grid_size: int = 6,
         steps: int = 12,
@@ -521,6 +522,7 @@ class ActiveGridNCA(nn.Module):
         self.num_colors = num_colors
         self.active_channels = active_channels
         self.color_channels = color_channels
+        self.color_update_every = color_update_every
         self.steps = steps
         self.firing_rate = firing_rate
 
@@ -621,7 +623,11 @@ class ActiveGridNCA(nn.Module):
         for step_idx in range(self.steps):
             # Odd tanh bound on msg preserves exact 0 when S_rule == 0.
             msg = torch.tanh(self.cross_read.read_message(state, keys, values))
-            if z_col is not None and col_sensory is not None and step_idx % 2 == 0:
+            if (
+                z_col is not None
+                and col_sensory is not None
+                and step_idx % self.color_update_every == 0
+            ):
                 z_view = z_col.view(
                     batch, self.num_colors, self.color_channels, height, width
                 )

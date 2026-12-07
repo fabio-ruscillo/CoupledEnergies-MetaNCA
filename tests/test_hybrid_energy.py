@@ -86,3 +86,35 @@ def test_potts_edge_head_produces_color_equivariant_diagonal():
     pot = heads(torch.zeros(1, 2, 4), torch.tensor([[[0, 1]]], dtype=torch.long))
     expected = -2.0 * torch.eye(3)
     torch.testing.assert_close(pot.edge_right[0, 0, 0], expected)
+
+
+def test_diagonal_8_neighbor_fields_match_exact_energy_differences_and_soft_beliefs():
+    """Verify 8-neighbor diagonal couplings preserve exact discrete and soft fields."""
+    gen = torch.Generator().manual_seed(19)
+    pot = EnergyPotentials(
+        unary=torch.randn(1, 6, 4, dtype=torch.float64, generator=gen),
+        edge_right=torch.randn(1, 2, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_down=torch.randn(1, 1, 3, 4, 4, dtype=torch.float64, generator=gen),
+        p=torch.randn(1, 6, 4, 2, dtype=torch.float64, generator=gen),
+        q=torch.randn(1, 6, 4, 2, dtype=torch.float64, generator=gen),
+        height=2,
+        width=3,
+        edge_dr=torch.randn(1, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_dl=torch.randn(1, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+    )
+    grid = torch.tensor([[0, 3, 1, 2, 0, 1]], dtype=torch.long)
+    base_e = compute_energy(pot, grid)[0]
+    fields = compute_fields(pot, grid)[0]
+    one_hot = torch.nn.functional.one_hot(grid, num_classes=4).double()
+    torch.testing.assert_close(compute_fields(pot, grid), compute_fields(pot, one_hot))
+    torch.testing.assert_close(compute_energy(pot, grid), compute_energy(pot, one_hot))
+
+    for site in range(6):
+        old_c = int(grid[0, site].item())
+        for col in range(4):
+            edited = grid.clone()
+            edited[0, site] = col
+            torch.testing.assert_close(
+                fields[site, col] - fields[site, old_c],
+                compute_energy(pot, edited)[0] - base_e,
+            )

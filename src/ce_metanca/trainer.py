@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 import torch
+import torch._dynamo as _dynamo
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
@@ -84,23 +85,30 @@ def _build_wrong_rule_programs(
 ) -> torch.Tensor:
     """Adapt each episode on a distinct rule from the same split when available."""
     split_rules = dataset.splits[split_name]
-    if len(split_rules) < 2:
+    base_groups: dict[str, list[str]] = {}
+    for rid in split_rules:
+        base_groups.setdefault(rid.split("@", 1)[0], []).append(rid)
+    base_names = list(base_groups.keys())
+    if len(base_names) < 2:
         # Single-rule smoke splits have no alternative rule; fall back to batch roll.
         return torch.roll(fallback_adapted, shifts=1, dims=0)
 
-    rule_to_idx = {rid: idx for idx, rid in enumerate(split_rules)}
+    base_to_idx = {bname: idx for idx, bname in enumerate(base_names)}
     sx_list: list[torch.Tensor] = []
     sy_list: list[torch.Tensor] = []
     for rule_id in rule_ids:
-        self_idx = rule_to_idx.get(rule_id, -1)
+        base_self = rule_id.split("@", 1)[0]
+        self_idx = base_to_idx.get(base_self, -1)
         if self_idx >= 0:
             raw_pick = int(
-                torch.randint(len(split_rules) - 1, (), generator=generator).item()
+                torch.randint(len(base_names) - 1, (), generator=generator).item()
             )
             pick = raw_pick + 1 if raw_pick >= self_idx else raw_pick
         else:
-            pick = int(torch.randint(len(split_rules), (), generator=generator).item())
-        other_id = split_rules[pick]
+            pick = int(torch.randint(len(base_names), (), generator=generator).item())
+        candidates = base_groups[base_names[pick]]
+        sub_pick = int(torch.randint(len(candidates), (), generator=generator).item())
+        other_id = candidates[sub_pick]
         x_bank = dataset.inputs[other_id]
         y_bank = dataset.outputs[other_id]
         perm = torch.randperm(x_bank.shape[0], generator=generator)[:support_shots]
@@ -155,6 +163,7 @@ def evaluate_split(
         generator=eval_gen,
         augment=False,
         episodes_per_rule=eff_ep_per_rule,
+        adaptive_batch_area=config.train.adaptive_batch_area,
     )
 
     conditions = (
@@ -246,6 +255,8 @@ def evaluate_split(
                             traj_beta=config.train.traj_beta,
                             traj_eta=config.train.traj_eta,
                             changed_pixel_weight=config.train.changed_pixel_weight,
+                            hard_pixel_weight=config.train.hard_pixel_weight,
+                            contrastive_weight=config.train.contrastive_weight,
                             energy_reg=config.train.energy_reg,
                             generator=loss_gen,
                         )
@@ -273,13 +284,14 @@ def evaluate_split(
 
                 preds = res.grid.view(take, num_queries, height, width)
                 for b_idx, rule_id in enumerate(rule_ids):
+                    base_id = rule_id.split("@", 1)[0]
                     gm = compute_grid_metrics(preds[b_idx], qy[b_idx], qx[b_idx])
-                    per_rule[cond].setdefault(rule_id, []).append(gm.exact_grid)
+                    per_rule[cond].setdefault(base_id, []).append(gm.exact_grid)
                     if cond == "adapted":
                         for key in detail_keys:
                             val = getattr(gm, key)
                             if val is not None:
-                                adapted_details[key].setdefault(rule_id, []).append(val)
+                                adapted_details[key].setdefault(base_id, []).append(val)
 
             seen_episodes += take
 
@@ -425,6 +437,14 @@ def train_model(
         else:
             print(f"Starting CE-MetaNCA on {dev_label}", flush=True)
     if config.train.compile_model and device.type == "cuda":
+        # Allow compiled kernels across all multi-scale HxW and tail batch buckets.
+        _dynamo.config.cache_size_limit = max(
+            96, int(_dynamo.config.cache_size_limit)
+        )
+        if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+            _dynamo.config.accumulated_cache_size_limit = max(
+                512, int(_dynamo.config.accumulated_cache_size_limit)
+            )
         # Fuse recurrent stencil and linear NCA steps without DDP graph breaks.
         compiled_active_colors: Any = torch.compile(
             raw_model.active_nca.forward_with_colors
@@ -466,6 +486,7 @@ def train_model(
         queries_per_episode=config.train.queries_per_episode,
         batch_size=config.train.batch_size,
         episodes_per_rule=config.train.episodes_per_rule,
+        adaptive_batch_area=config.train.adaptive_batch_area,
     )
     steps_per_epoch = max(1, batches_per_epoch // world_size)
     total_steps = max(1, steps_per_epoch * config.train.epochs)
@@ -531,6 +552,8 @@ def train_model(
                     augment=True,
                     episodes_per_rule=config.train.episodes_per_rule,
                     permute_all_colors=config.train.permute_all_colors,
+                    dihedral_augment=config.train.dihedral_augment,
+                    adaptive_batch_area=config.train.adaptive_batch_area,
                 )
                 usable = (
                     (len(batches) // world_size) * world_size
@@ -595,6 +618,7 @@ def train_model(
                     "train_clean_pl": means.get("clean_pl", 0.0),
                     "train_bridge_pl": means.get("bridge_pl", 0.0),
                     "train_traj_pl": means.get("traj_pl", 0.0),
+                    "train_contrast_pl": means.get("contrast_pl", 0.0),
                     "train_energy_reg": means.get("energy_reg", 0.0),
                     "train_pl_exact": means.get("pl_exact", 0.0),
                     "train_traj_exact": means.get("traj_exact", 0.0),

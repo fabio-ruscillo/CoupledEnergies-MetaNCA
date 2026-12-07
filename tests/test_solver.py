@@ -141,3 +141,48 @@ def test_solve_batch_lowers_energy_for_multiple_queries_simultaneously():
     e_start = compute_energy(pot, grids.reshape(3, -1))
     assert res.grid.shape == (3, 2, 3)
     assert (res.energy <= e_start + 1e-12).all()
+
+
+def test_cached_gibbs_and_solve_batch_with_8_neighbor_diagonal_edges():
+    """Verify O(1) incremental diagonal field updates match block=1 recomputation."""
+    gen = torch.Generator().manual_seed(33)
+    pot1 = EnergyPotentials(
+        unary=torch.randn(1, 6, 4, dtype=torch.float64, generator=gen),
+        edge_right=torch.randn(1, 2, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_down=torch.randn(1, 1, 3, 4, 4, dtype=torch.float64, generator=gen),
+        p=torch.randn(1, 6, 4, 2, dtype=torch.float64, generator=gen),
+        q=torch.randn(1, 6, 4, 2, dtype=torch.float64, generator=gen),
+        height=2,
+        width=3,
+        edge_dr=torch.randn(1, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_dl=torch.randn(1, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+    )
+    grid1 = torch.randint(4, (2, 3), generator=gen)
+    fast = focused_gibbs(pot1, grid1, seeds=(4, 9), moves=20, temperature=0.8, block=5)
+    ref = focused_gibbs(pot1, grid1, seeds=(4, 9), moves=20, temperature=0.8, block=1)
+    assert torch.equal(fast.grid, ref.grid)
+    torch.testing.assert_close(
+        fast.energy, compute_energy(pot1, fast.grid.reshape(1, -1))[0]
+    )
+
+    pot_b = EnergyPotentials(
+        unary=torch.randn(2, 6, 4, dtype=torch.float64, generator=gen),
+        edge_right=torch.randn(2, 2, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_down=torch.randn(2, 1, 3, 4, 4, dtype=torch.float64, generator=gen),
+        p=torch.randn(2, 6, 4, 2, dtype=torch.float64, generator=gen),
+        q=torch.randn(2, 6, 4, 2, dtype=torch.float64, generator=gen),
+        height=2,
+        width=3,
+        edge_dr=torch.randn(2, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+        edge_dl=torch.randn(2, 1, 2, 4, 4, dtype=torch.float64, generator=gen),
+    )
+    grids = torch.randint(4, (2, 2, 3), generator=gen)
+    cfg = SolverConfig(
+        relax_steps=4, gibbs_chains=2, gibbs_moves=16, gibbs_block=4, greedy_sweeps=2
+    )
+    res_b = solve_batch(pot_b, grids, cfg, seed=11)
+    e0 = compute_energy(pot_b, grids.reshape(2, -1))
+    assert (res_b.energy <= e0 + 1e-12).all()
+    torch.testing.assert_close(
+        res_b.energy, compute_energy(pot_b, res_b.grid.flatten(1))
+    )

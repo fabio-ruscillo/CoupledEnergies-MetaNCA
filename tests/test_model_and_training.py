@@ -396,3 +396,47 @@ def test_train_model_resume_continues_epochs_and_history_without_duplicates(tmp_
     saved_last = torch.load(last_ckpt, map_location="cpu", weights_only=True)
     assert saved_last["epoch"] == 4
     assert saved_last["step"] == 4
+
+
+def test_adapt_rule_heterogeneous_matches_uniform_and_handles_mixed_shapes():
+    """Verify per-shot heterogeneous support adaptation matches batched adaptation."""
+    torch.manual_seed(13)
+    cfg = ModelConfig(
+        num_colors=4,
+        rule_grid_size=2,
+        rule_channels=4,
+        meta_hidden_channels=2,
+        meta_steps=2,
+        meta_mlp_hidden=8,
+        support_steps=2,
+        active_channels=4,
+        color_channels=2,
+        color_update_every=1,
+        active_steps=2,
+        active_mlp_hidden=8,
+        use_diagonal_edges=True,
+        energy_rank=2,
+        local_edge_hidden=8,
+        firing_rate=1.0,
+        adaptation_rounds=2,
+        jitter_max_rounds=2,
+    )
+    model = CEMetaNCA(cfg).eval()
+    sx = torch.tensor([[[[0, 1], [2, 3]], [[1, 0], [3, 2]]]], dtype=torch.long)
+    sy = torch.tensor([[[[1, 2], [3, 0]], [[2, 1], [0, 3]]]], dtype=torch.long)
+
+    prog_batch, _ = model.adapt_rule(sx, sy)
+    prog_hetero, _ = model.adapt_rule_heterogeneous(
+        [(sx[0, 0], sy[0, 0]), (sx[0, 1], sy[0, 1])]
+    )
+    torch.testing.assert_close(prog_batch, prog_hetero, atol=1e-5, rtol=1e-5)
+
+    # Distinct support shapes (2x3 and 4x2) must also produce finite rule programs.
+    s_mix = [
+        (torch.zeros(2, 3, dtype=torch.long), torch.ones(2, 3, dtype=torch.long)),
+        (torch.ones(4, 2, dtype=torch.long), torch.full((4, 2), 2, dtype=torch.long)),
+    ]
+    prog_mix, trace_mix = model.adapt_rule_heterogeneous(s_mix)
+    assert prog_mix.shape == (1, 4, 2, 2)
+    assert len(trace_mix.programs) == 2
+    assert torch.isfinite(prog_mix).all()
