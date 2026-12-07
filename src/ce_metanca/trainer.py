@@ -190,6 +190,12 @@ def evaluate_split(
     adapted_queries_timed = 0
     adapt_seconds = 0.0
     solve_seconds = 0.0
+    use_amp = config.train.use_amp and device.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16
+        if use_amp and torch.cuda.is_bf16_supported()
+        else torch.float16
+    )
 
     with timed_section(device) as total_eval_time:
         for batch in batches:
@@ -209,7 +215,8 @@ def evaluate_split(
             rule_ids = batch.rule_ids[:take]
 
             with timed_section(device) as adapt_timer:
-                adapted_rule, _ = model.adapt_rule(sx, sy)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    adapted_rule, _ = model.adapt_rule(sx, sy)
             adapt_seconds += adapt_timer.seconds
             adapted_episodes_timed += take
 
@@ -218,16 +225,17 @@ def evaluate_split(
                 rule_map["empty"] = model.empty_rule_program(
                     take, device=device, dtype=adapted_rule.dtype
                 )
-                rule_map["wrong_rule"] = _build_wrong_rule_programs(
-                    model,
-                    dataset,
-                    split_name,
-                    rule_ids,
-                    support_shots=config.train.support_shots,
-                    device=device,
-                    generator=eval_gen,
-                    fallback_adapted=adapted_rule,
-                )
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    rule_map["wrong_rule"] = _build_wrong_rule_programs(
+                        model,
+                        dataset,
+                        split_name,
+                        rule_ids,
+                        support_shots=config.train.support_shots,
+                        device=device,
+                        generator=eval_gen,
+                        fallback_adapted=adapted_rule,
+                    )
 
             _, num_queries, height, width = qx.shape
             flat_qx = qx.reshape(take * num_queries, height, width)
@@ -242,7 +250,10 @@ def evaluate_split(
                 )
                 if cond == "adapted":
                     with timed_section(device) as solve_timer:
-                        potentials = model.encode_query_energy(flat_qx, rep_rule)
+                        with torch.amp.autocast(
+                            "cuda", dtype=amp_dtype, enabled=use_amp
+                        ):
+                            potentials = model.encode_query_energy(flat_qx, rep_rule)
                         b_loss, b_stats = funnel_pseudolikelihood_loss(
                             potentials,
                             flat_qx,
@@ -274,7 +285,8 @@ def evaluate_split(
                     solver_attempts.append(float(res.attempts.float().mean().item()))
                     solver_stops.append(float(res.stopped.float().mean().item()))
                 else:
-                    potentials = model.encode_query_energy(flat_qx, rep_rule)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        potentials = model.encode_query_energy(flat_qx, rep_rule)
                     res = solve_batch(
                         potentials,
                         flat_qx,
