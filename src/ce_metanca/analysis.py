@@ -23,7 +23,14 @@ def summarize_history(records: list[dict]) -> dict[str, float | int | None]:
 
     val_records = [r for r in records if "adapted_exact_grid" in r]
     best = (
-        max(val_records, key=lambda r: r["adapted_exact_grid"])
+        max(
+            val_records,
+            key=lambda r: (
+                r["adapted_exact_grid"],
+                r.get("adapted_copy_gain_area", 0.0),
+                r["epoch"] if "adapted_copy_gain_area" in r else 0,
+            ),
+        )
         if val_records
         else None
     )

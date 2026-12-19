@@ -1,5 +1,6 @@
 """Cellular automata primitives: pure 3x3 perception, Meta-NCA, and Active-NCA."""
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -7,6 +8,23 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .geometry import coordinate_features, rule_coordinates
+
+
+@dataclass(frozen=True)
+class EncodedSupportBank:
+    """Token pool, structural region masks, and residual totals for one shape bank."""
+
+    keys: Tensor
+    values: Tensor
+    masks: tuple[Tensor, Tensor, Tensor]
+    log_counts: tuple[Tensor, Tensor, Tensor]
+    occupancy_sum: Tensor
+    active_shots_sum: Tensor
+    num_shots: int
+    changed_res_sum: Tensor
+    changed_cells: Tensor
+    kept_res_sum: Tensor
+    kept_cells: Tensor
 
 
 def _build_base_kernels() -> Tensor:
@@ -211,6 +229,7 @@ class SupportResidualEncoder(nn.Module):
         hidden_dim: int = 64,
         firing_rate: float = 0.5,
         dropout: float = 0.0,
+        region_readout: bool = False,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -218,6 +237,11 @@ class SupportResidualEncoder(nn.Module):
         self.rule_grid_size = rule_grid_size
         self.color_channels = color_channels
         self.support_steps = support_steps
+        self.region_merge = (
+            nn.Linear(3 * rule_channels + 6, rule_channels, bias=False)
+            if region_readout
+            else None
+        )
         self.firing_rate = firing_rate
         self.num_heads = 4 if rule_channels % 4 == 0 else 1
         self.head_dim = rule_channels // self.num_heads
@@ -263,6 +287,219 @@ class SupportResidualEncoder(nn.Module):
         self.register_buffer(
             "rule_coords", rule_coordinates(rule_grid_size), persistent=False
         )
+
+    def _project_rule_queries(self, rule_state: Tensor) -> Tensor:
+        """Project [B, C_rule + C_meta, G, G] into [B, heads, G*G, head_dim] queries."""
+        batch = rule_state.shape[0]
+        dtype = rule_state.dtype
+        r_tokens = rule_state.flatten(2).transpose(1, 2)
+        r_coords = self.rule_coords.to(dtype).unsqueeze(0).expand(batch, -1, -1)
+        queries = self.q_norm(self.cell_query(torch.cat((r_tokens, r_coords), dim=-1)))
+        return queries.view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
+
+    def _support_tokens(
+        self,
+        support_inputs: Tensor,
+        support_targets: Tensor,
+        e_pl: Tensor,
+        e_init: Tensor,
+        *,
+        dtype: torch.dtype,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Extract local sensory features shared by both readout protocols."""
+        batch, shots, height, width = support_inputs.shape
+        bs = batch * shots
+        x_oh = F.one_hot(support_inputs.long(), self.num_colors).to(dtype)
+        y_oh = F.one_hot(support_targets.long(), self.num_colors).to(dtype)
+        diff = y_oh - x_oh
+        e_pl_d = e_pl.to(dtype)
+        e_init_d = e_init.to(dtype)
+
+        coords = coordinate_features(
+            height, width, device=support_inputs.device, dtype=dtype
+        )
+        coords_hw = coords.permute(1, 2, 0).expand(batch, shots, height, width, 3)
+
+        packed = torch.cat((x_oh, y_oh, diff, e_pl_d, e_init_d, coords_hw), dim=-1)
+        packed = packed.reshape(bs, height, width, -1).permute(0, 3, 1, 2)
+        if self.color_channels > 0:
+            col_inv = self._encode_color_invariant(
+                x_oh, y_oh, diff, e_pl_d, e_init_d, coords, generator=generator
+            )
+            packed = torch.cat((packed, col_inv), dim=1)
+
+        state = F.relu(self.stem(packed))
+        for _ in range(self.support_steps):
+            delta = self._supp_main_delta(state, packed)
+            state = state + apply_stochastic_mask(
+                delta, self.firing_rate, training=self.training, generator=generator
+            )
+
+        tokens = state.flatten(2).transpose(1, 2)
+        coord_tokens = coords.flatten(1).transpose(0, 1).unsqueeze(0)
+        tokens = tokens + self.pos_proj(coord_tokens)
+
+        return tokens, x_oh
+
+    def encode_support_bank(
+        self,
+        support_inputs: Tensor,
+        support_targets: Tensor,
+        e_pl: Tensor,
+        e_init: Tensor,
+        *,
+        dtype: torch.dtype,
+        generator: torch.Generator | None = None,
+    ) -> EncodedSupportBank:
+        """Run local 3x3 cellular steps per shot and pack tokens for joint pooling."""
+        batch, shots, height, width = support_inputs.shape
+        bs = batch * shots
+        sites = height * width
+        tokens, x_oh = self._support_tokens(
+            support_inputs, support_targets, e_pl, e_init,
+            dtype=dtype, generator=generator,
+        )
+        keys = (
+            self.k_norm(self.key_proj(tokens))
+            .view(batch, shots * sites, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        values = (
+            self.val_proj(tokens)
+            .view(batch, shots * sites, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+
+        work_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        changed = support_inputs.ne(support_targets).view(batch, shots, sites)
+        counts = x_oh.view(bs, sites, self.num_colors).sum(dim=1)
+        # Tied modal colors share background status under full S_10 palette permutation.
+        modal = counts == counts.amax(dim=1, keepdim=True)
+        bg = modal.gather(1, support_inputs.reshape(bs, sites).long()).view(
+            batch, shots, sites
+        )
+        raw_masks = (changed, ~changed & ~bg, ~changed & bg)
+
+        flat_masks: list[Tensor] = []
+        log_counts: list[Tensor] = []
+        occ_list: list[Tensor] = []
+        act_list: list[Tensor] = []
+        for m_shot in raw_masks:
+            cnt = m_shot.to(work_dtype).sum(dim=-1)
+            # Subtracting log(region_count) equalizes prior mass across grid scales.
+            l_cnt = cnt.clamp_min(1.0).log().unsqueeze(-1).expand(-1, -1, sites)
+            flat_masks.append(m_shot.reshape(batch, shots * sites))
+            log_counts.append(l_cnt.reshape(batch, shots * sites))
+            occ_list.append((cnt / float(max(1, sites))).sum(dim=-1))
+            act_list.append((cnt > 0.0).to(work_dtype).sum(dim=-1))
+
+        max_cell_norm = math.sqrt(2.0)
+        norm_dtype = torch.float64 if e_pl.dtype == torch.float64 else torch.float32
+        cell_res = (
+            torch.linalg.vector_norm(e_pl.to(norm_dtype), dim=-1)
+            + torch.linalg.vector_norm(e_init.to(norm_dtype), dim=-1)
+        ) / (2.0 * max_cell_norm)
+        flat_res = cell_res.reshape(batch, -1)
+        changed_f = changed.to(norm_dtype).reshape(batch, -1)
+        kept_f = 1.0 - changed_f
+        chg_res = (flat_res * changed_f).sum(dim=-1)
+        chg_sum = changed_f.sum(dim=-1)
+        kep_res = (flat_res * kept_f).sum(dim=-1)
+        kep_sum = kept_f.sum(dim=-1)
+
+        return EncodedSupportBank(
+            keys=keys,
+            values=values,
+            masks=(flat_masks[0], flat_masks[1], flat_masks[2]),
+            log_counts=(log_counts[0], log_counts[1], log_counts[2]),
+            occupancy_sum=torch.stack(occ_list, dim=-1),
+            active_shots_sum=torch.stack(act_list, dim=-1),
+            num_shots=shots,
+            changed_res_sum=chg_res,
+            changed_cells=chg_sum,
+            kept_res_sum=kep_res,
+            kept_cells=kep_sum,
+        )
+
+    def pool_joint_supports(
+        self,
+        rule_state: Tensor,
+        banks: tuple[EncodedSupportBank, ...] | list[EncodedSupportBank],
+    ) -> tuple[Tensor, Tensor]:
+        """Internalize all demonstrations together via joint cross-shot pooling."""
+        if self.region_merge is None:
+            raise RuntimeError("pool_joint_supports requires region_readout=True.")
+        batch = rule_state.shape[0]
+        orig_dtype = rule_state.dtype
+        work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+
+        queries = self._project_rule_queries(rule_state)
+        keys = (
+            banks[0].keys
+            if len(banks) == 1
+            else torch.cat([b.keys for b in banks], dim=2)
+        )
+        values = (
+            banks[0].values
+            if len(banks) == 1
+            else torch.cat([b.values for b in banks], dim=2)
+        )
+        total_shots = float(max(1, sum(b.num_shots for b in banks)))
+
+        with torch.amp.autocast(device_type=queries.device.type, enabled=False):
+            scores = (
+                queries.to(work_dtype) @ keys.to(work_dtype).transpose(-1, -2)
+            ) / math.sqrt(self.head_dim)
+            v_fp = values.to(work_dtype)
+            parts: list[Tensor] = []
+            min_val = torch.finfo(work_dtype).min
+            for r_idx in range(3):
+                mask = (
+                    banks[0].masks[r_idx]
+                    if len(banks) == 1
+                    else torch.cat([b.masks[r_idx] for b in banks], dim=1)
+                )
+                l_cnt = (
+                    banks[0].log_counts[r_idx]
+                    if len(banks) == 1
+                    else torch.cat([b.log_counts[r_idx] for b in banks], dim=1)
+                )
+                valid = mask[:, None, None, :]
+                adj_scores = scores - l_cnt[:, None, None, :]
+                masked = torch.where(valid, adj_scores, min_val)
+                # Joint softmax across all demonstrations lets rule clauses specialize
+                # across registers without averaging incompatible shots together.
+                weights = masked.softmax(dim=-1) * valid
+                read = weights @ v_fp
+                parts.append(read.transpose(1, 2).flatten(2))
+
+            occ_tot = torch.stack([b.occupancy_sum for b in banks], dim=0).sum(dim=0)
+            act_tot = torch.stack([b.active_shots_sum for b in banks], dim=0).sum(dim=0)
+            occ_mean = occ_tot / total_shots
+            act_mean = act_tot / total_shots
+            meta_ctx = torch.cat((occ_mean, act_mean), dim=-1)[:, None, :].expand(
+                -1, queries.shape[2], -1
+            )
+            parts.append(meta_ctx)
+
+            chg_res = torch.stack([b.changed_res_sum for b in banks], dim=0).sum(dim=0)
+            chg_tot = torch.stack([b.changed_cells for b in banks], dim=0).sum(dim=0)
+            kep_res = torch.stack([b.kept_res_sum for b in banks], dim=0).sum(dim=0)
+            kep_tot = torch.stack([b.kept_cells for b in banks], dim=0).sum(dim=0)
+            # Average residuals separately over edited and preserved regions so sparse
+            # edits avoid area dilution yet contract smoothly without clamping.
+            eta_chg = chg_res / chg_tot.clamp_min(1.0)
+            eta_kep = kep_res / kep_tot.clamp_min(1.0)
+            eta_fp = torch.maximum(eta_chg, eta_kep).clamp(0.0, 1.0)
+
+        merged = self.region_merge(torch.cat(parts, dim=-1).to(orig_dtype))
+        delta_a = merged.view(
+            batch, self.rule_grid_size, self.rule_grid_size, self.rule_channels
+        ).permute(0, 3, 1, 2)
+        eta = eta_fp.to(orig_dtype).unsqueeze(1)
+        stimulus = delta_a * eta[:, :, None, None]
+        return stimulus, eta
 
     def _supp_color_delta(self, z_col: Tensor, col_packed: Tensor) -> Tensor:
         colors = self.num_colors
@@ -329,39 +566,24 @@ class SupportResidualEncoder(nn.Module):
         generator: torch.Generator | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Encode [B, s, H, W] supports + residuals into [B, C_rule, G, G] stimulus."""
+        if self.region_merge is not None:
+            bank = self.encode_support_bank(
+                support_inputs,
+                support_targets,
+                e_pl,
+                e_init,
+                dtype=rule_state.dtype,
+                generator=generator,
+            )
+            return self.pool_joint_supports(rule_state, (bank,))
+
         batch, shots, height, width = support_inputs.shape
         bs = batch * shots
         dtype = rule_state.dtype
-        x_oh = F.one_hot(support_inputs.long(), self.num_colors).to(dtype)
-        y_oh = F.one_hot(support_targets.long(), self.num_colors).to(dtype)
-        diff = y_oh - x_oh
-        e_pl_d = e_pl.to(dtype)
-        e_init_d = e_init.to(dtype)
-
-        coords = coordinate_features(
-            height, width, device=rule_state.device, dtype=dtype
+        tokens, _ = self._support_tokens(
+            support_inputs, support_targets, e_pl, e_init,
+            dtype=dtype, generator=generator,
         )
-        coords_hw = coords.permute(1, 2, 0).expand(batch, shots, height, width, 3)
-
-        packed = torch.cat((x_oh, y_oh, diff, e_pl_d, e_init_d, coords_hw), dim=-1)
-        packed = packed.reshape(bs, height, width, -1).permute(0, 3, 1, 2)
-        if self.color_channels > 0:
-            col_inv = self._encode_color_invariant(
-                x_oh, y_oh, diff, e_pl_d, e_init_d, coords, generator=generator
-            )
-            packed = torch.cat((packed, col_inv), dim=1)
-
-        state = F.relu(self.stem(packed))
-        for _ in range(self.support_steps):
-            # Keep support grids and residuals clamped at every local cellular step.
-            delta = self._supp_main_delta(state, packed)
-            state = state + apply_stochastic_mask(
-                delta, self.firing_rate, training=self.training, generator=generator
-            )
-
-        tokens = state.flatten(2).transpose(1, 2)
-        coord_tokens = coords.flatten(1).transpose(0, 1).unsqueeze(0)
-        tokens = tokens + self.pos_proj(coord_tokens)
 
         keys = (
             self.k_norm(self.key_proj(tokens))
@@ -375,18 +597,14 @@ class SupportResidualEncoder(nn.Module):
         )
 
         # Repeat current rule state across support shots for order-invariant readout.
-        r_tokens = rule_state.flatten(2).transpose(1, 2)
-        r_coords = self.rule_coords.to(dtype).unsqueeze(0).expand(batch, -1, -1)
-        queries = self.q_norm(
-            self.cell_query(torch.cat((r_tokens, r_coords), dim=-1))
-        )
         queries = (
-            queries.unsqueeze(1)
-            .expand(-1, shots, -1, -1)
+            self._project_rule_queries(rule_state)
+            .transpose(1, 2)
+            .unsqueeze(1)
+            .expand(-1, shots, -1, -1, -1)
             .reshape(bs, -1, self.num_heads, self.head_dim)
             .transpose(1, 2)
         )
-
         attended = _exact_cross_attention(queries, keys, values)
         delta_a = (
             attended.transpose(1, 2)

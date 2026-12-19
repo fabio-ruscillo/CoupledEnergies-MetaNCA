@@ -1,10 +1,12 @@
 # Coupled Energy MetaLearnNCA (CE-MetaNCA)
 
-**Coupled Energy MetaLearnNCA** (`ce_metanca`) is a modular PyTorch library and command-line suite for episodic few-shot grid reasoning (ARC-style `10x10` transformations). It unifies closed-loop cellular rule elaboration ([MetaLearnNCA](https://arxiv.org/abs/2610.08479), [Online Task Adaptation](https://arxiv.org/abs/2609.29281)), explicit pairwise classical energies ([CRAM](https://arxiv.org/html/2611.17309v1)), and numerically exact margin cross-entropy ([Barron et al., 2026](https://arxiv.org/abs/2610.31642)).
+**Coupled Energy MetaLearnNCA** (`ce_metanca`) is a modular PyTorch library and command-line suite for episodic few-shot grid reasoning (ARC-style multiscale transformations). It unifies closed-loop cellular rule elaboration ([MetaLearnNCA](https://arxiv.org/abs/2610.08479), [Online Task Adaptation](https://arxiv.org/abs/2609.29281)), explicit pairwise classical energies ([CRAM](https://arxiv.org/html/2611.17309v1)), and numerically exact margin cross-entropy ([Barron et al., 2026](https://arxiv.org/abs/2610.31642)).
 
-At deployment, all slow neural weights are frozen. Given solved support pairs $(X_s, Y_s)$ of an unseen rule, a `6x6` **Meta-NCA** refines a compact rule memory $S_{\text{rule}}$ over $K$ closed-loop rounds driven by analytical energy residuals—without running an iterative solver or computing parameter gradients. Given a new query grid $X_q$, an **Active-NCA** reads $S_{\text{rule}}$ once to build an explicit FP32 hybrid energy landscape $E(Z \mid X_q, S_{\text{rule}})$, and a gradient-free two-phase solver (**Hopfield-NCA + Focused Gibbs**) finds the minimum-energy output grid $Z^\star$.
+At deployment, all slow neural weights are frozen. Given solved support pairs $(X_s, Y_s)$ of an unseen rule, a `6x6` **Meta-NCA** refines a compact rule memory $S_{\text{rule}}$ over $K$ closed-loop rounds driven by analytical energy residuals—without running an iterative solver or computing parameter gradients. Given a new query grid $X_q$, an **Active-NCA** reads $S_{\text{rule}}$ once to build an explicit FP32 hybrid energy landscape $E(Z \mid X_q, S_{\text{rule}})$, and a gradient-free two-phase solver (**Hopfield-NCA + Focused Gibbs**) searches for a low-energy output grid $Z^\star$.
 
 ## Documentation Index
+
+- **[V9 long run and ARC-AGI-1 evaluation](docs/V9.md)** — Reference configuration, data splits, paired controls, checkpoint selection and reproducible commands.
 
 - **[Architecture Guide](docs/ARCHITECTURE.md)** — Explanation of Meta-NCA, Active-NCA, FP32 Hybrid Energies (`U, L, P, Q`), and the two-phase solver.
 - **[Algorithms, Parameters, Diagnostics, and Reproducibility](docs/ALGORITHMS_AND_TRAINING.md)** — Algorithms 1–2, exposed parameters and defaults, zero-overhead live diagnostics/timings, and known limitations.

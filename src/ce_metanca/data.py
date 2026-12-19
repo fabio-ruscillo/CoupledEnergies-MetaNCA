@@ -1,6 +1,6 @@
 """Load rule banks from user-supplied paths and form disjoint episodic batches."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -8,8 +8,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import Tensor
-
-from .geometry import sample_episode_transform
 
 
 @dataclass(frozen=True)
@@ -20,6 +18,7 @@ class RuleDataset:
     inputs: dict[str, Tensor]
     outputs: dict[str, Tensor]
     num_colors: int
+    families: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

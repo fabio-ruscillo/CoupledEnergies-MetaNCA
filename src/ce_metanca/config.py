@@ -32,8 +32,11 @@ class ModelConfig:
     dropout: float = 0.0
     adaptation_rounds: int = 3
     jitter_max_rounds: int = 4
+    v9: bool = False
 
     def __post_init__(self) -> None:
+        if self.v9 and self.color_channels < 1:
+            raise ValueError("The v9 color readout needs color_channels >= 1.")
         positive_ints = (
             "num_colors",
             "rule_grid_size",
@@ -137,6 +140,7 @@ class TrainConfig:
     contrastive_weight: float = 0.0
     energy_reg: float = 1e-4
     support_loss_weight: float = 0.0
+    rule_contrast_weight: float = 0.0
     eval_every: int = 10
     max_val_episodes: int | None = None
     use_amp: bool = True
@@ -172,7 +176,11 @@ class TrainConfig:
             raise ValueError("traj_eta must lie in (0, 1].")
         if not (0.0 <= self.bridge_min_rate <= self.bridge_max_rate <= 1.0):
             raise ValueError("Require 0 <= bridge_min_rate <= bridge_max_rate <= 1.")
-        if self.energy_reg < 0.0 or self.support_loss_weight < 0.0:
+        if (
+            self.energy_reg < 0.0
+            or self.support_loss_weight < 0.0
+            or self.rule_contrast_weight < 0.0
+        ):
             raise ValueError("Regularization weights must be nonnegative.")
         if not (0.0 <= self.hard_pixel_weight <= 1.0):
             raise ValueError("hard_pixel_weight must lie in [0, 1].")

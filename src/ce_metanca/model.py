@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 
 import torch
 from torch import Tensor, nn
@@ -77,6 +78,7 @@ class CEMetaNCA(nn.Module):
             local_hidden=config.local_edge_hidden,
             copy_bias_init=config.copy_bias_init,
             use_diagonal_edges=config.use_diagonal_edges,
+            factorized=config.v9,
         )
         self.support_encoder = SupportResidualEncoder(
             num_colors=config.num_colors,
@@ -86,6 +88,7 @@ class CEMetaNCA(nn.Module):
             d_model=config.active_channels,
             color_channels=config.color_channels,
             support_steps=config.support_steps,
+            region_readout=config.v9,
             hidden_dim=config.active_mlp_hidden,
             firing_rate=config.firing_rate,
             dropout=config.dropout,
@@ -222,8 +225,50 @@ class CEMetaNCA(nn.Module):
         if total_rounds == 0:
             return rule_state[:, : self.config.rule_channels], AdaptationTrace((), ())
 
-        programs: list[Tensor] = []
-        gates: list[Tensor] = []
+        if self.support_encoder.region_merge is not None:
+            by_shape: dict[tuple[int, int], tuple[list[Tensor], list[Tensor]]] = {}
+            for sx_g, sy_g in supports:
+                skey = (int(sx_g.shape[-2]), int(sx_g.shape[-1]))
+                if skey not in by_shape:
+                    by_shape[skey] = ([], [])
+                by_shape[skey][0].append(sx_g)
+                by_shape[skey][1].append(sy_g)
+            shape_groups = [
+                (
+                    torch.stack(xs, dim=0).unsqueeze(0),
+                    torch.stack(ys, dim=0).unsqueeze(0),
+                )
+                for xs, ys in by_shape.values()
+            ]
+            programs: list[Tensor] = []
+            gates: list[Tensor] = []
+            for _ in range(total_rounds):
+                cur_program = rule_state[:, : self.config.rule_channels]
+                banks = []
+                for sx_grp, sy_grp in shape_groups:
+                    e_pl, e_init, _ = self._support_residuals(
+                        sx_grp, sy_grp, cur_program, generator=generator
+                    )
+                    banks.append(
+                        self.support_encoder.encode_support_bank(
+                            sx_grp,
+                            sy_grp,
+                            e_pl,
+                            e_init,
+                            dtype=rule_state.dtype,
+                            generator=generator,
+                        )
+                    )
+                stimulus, eta = self.support_encoder.pool_joint_supports(
+                    rule_state, banks
+                )
+                rule_state = self.meta_nca(rule_state, stimulus, generator=generator)
+                programs.append(rule_state[:, : self.config.rule_channels])
+                gates.append(eta.detach())
+            return programs[-1], AdaptationTrace(tuple(programs), tuple(gates))
+
+        programs = []
+        gates = []
         for _ in range(total_rounds):
             cur_program = rule_state[:, : self.config.rule_channels]
             stim_parts: list[Tensor] = []
@@ -255,6 +300,7 @@ class CEMetaNCA(nn.Module):
         query_targets: Tensor,
         *,
         train_cfg: TrainConfig,
+        rule_ids: tuple[str, ...] | None = None,
         generator: torch.Generator | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Delegate forward() to episode_loss() so DistributedDataParallel hooks run."""
@@ -264,8 +310,59 @@ class CEMetaNCA(nn.Module):
             query_inputs,
             query_targets,
             train_cfg=train_cfg,
+            rule_ids=rule_ids,
             generator=generator,
         )
+
+    def _compute_causal_rule_focus(
+        self,
+        final_pot: EnergyPotentials,
+        query_inputs: Tensor,
+        query_targets: Tensor,
+        final_rule: Tensor,
+        rule_ids: tuple[str, ...] | None,
+    ) -> tuple[Tensor, Tensor]:
+        """Focus meta-gradients on episodes not yet beating a mismatched rule memory."""
+        batch, num_queries, height, width = query_inputs.shape
+        if batch < 2:
+            zero = final_pot.unary.new_zeros(())
+            return zero, zero
+
+        if rule_ids is None:
+            raise ValueError("Rule contrast requires base rule IDs for each episode.")
+        if len(rule_ids) != batch:
+            raise ValueError("Expected one rule ID per episode.")
+        bases = [rid.split("@", 1)[0] for rid in rule_ids]
+        if len(set(bases)) == 1:
+            zero = final_pot.unary.new_zeros(())
+            return zero, zero
+
+        # A different base is available for every row, even with repeated scales.
+        wrong_idx = [
+            next(
+                j for j in range(i + 1, i + batch)
+                if bases[j % batch] != base
+            ) % batch
+            for i, base in enumerate(bases)
+        ]
+        # Compare first query of each episode against a detached mismatched rule.
+        q0_x = query_inputs[:, 0]
+        q0_y = query_targets[:, 0].long().flatten(1)
+        pos_u = final_pot.unary.view(batch, num_queries, height * width, -1)[:, 0]
+        ell_pos = pos_u.gather(-1, q0_y.unsqueeze(-1)).squeeze(-1).mean(dim=-1)
+
+        with torch.no_grad():
+            wrong_rule = final_rule.detach()[wrong_idx]
+            neg_pot = self.encode_query_energy(q0_x, wrong_rule)
+            ell_neg_raw = (
+                neg_pot.unary.gather(-1, q0_y.unsqueeze(-1)).squeeze(-1).mean(dim=-1)
+            )
+            # Bound the reference at chance and train only the correct pairing.
+            ell_neg = ell_neg_raw.clamp_max(math.log(self.config.num_colors))
+
+        focus = F.softplus(2.0 * (ell_pos - ell_neg + 0.10)).mean()
+        gain = (ell_neg_raw - ell_pos.detach()).mean()
+        return focus, gain
 
     def episode_loss(
         self,
@@ -275,6 +372,7 @@ class CEMetaNCA(nn.Module):
         query_targets: Tensor,
         *,
         train_cfg: TrainConfig,
+        rule_ids: tuple[str, ...] | None = None,
         generator: torch.Generator | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Compute Algorithm 1 episode loss and detached on-device diagnostics."""
@@ -298,7 +396,7 @@ class CEMetaNCA(nn.Module):
             support_inputs, support_targets, rounds=rounds, generator=generator
         )
 
-        # Supervise both round 1 and final round so later rounds strictly improve k=1.
+        # Early supervision gives the first write its own query gradient.
         supervise_indices = (0, rounds - 1) if rounds > 1 else (0,)
         weights = (0.25, 0.75) if rounds > 1 else (1.0,)
 
@@ -344,6 +442,7 @@ class CEMetaNCA(nn.Module):
                 q_pot,
                 flat_qx,
                 flat_qy,
+                direct_supervision=self.config.v9,
                 bridge_weight=train_cfg.bridge_weight,
                 bridge_min_rate=train_cfg.bridge_min_rate,
                 bridge_max_rate=train_cfg.bridge_max_rate,
@@ -372,6 +471,7 @@ class CEMetaNCA(nn.Module):
                 supp_pot,
                 flat_sx,
                 flat_sy,
+                direct_supervision=self.config.v9,
                 bridge_weight=train_cfg.bridge_weight,
                 bridge_min_rate=train_cfg.bridge_min_rate,
                 bridge_max_rate=train_cfg.bridge_max_rate,
@@ -389,6 +489,13 @@ class CEMetaNCA(nn.Module):
         else:
             supp_loss = total_loss.new_zeros(())
 
+        causal_gain = total_loss.new_zeros(())
+        if self.config.v9 and train_cfg.rule_contrast_weight > 0.0:
+            c_focus, causal_gain = self._compute_causal_rule_focus(
+                q_pot, query_inputs, query_targets, final_rule, rule_ids
+            )
+            total_loss = total_loss + train_cfg.rule_contrast_weight * c_focus
+
         # Keep per-step diagnostics on device to avoid host-GPU sync stalls in training.
         stats = {
             "loss": total_loss.detach(),
@@ -404,4 +511,8 @@ class CEMetaNCA(nn.Module):
             "eta_final": trace.error_gates[-1].mean(),
             "rule_rms": final_rule.detach().float().square().mean().sqrt(),
         }
+        if self.config.v9:
+            stats["edit_bce"] = last_stats["edit_bce"]
+            stats["color_nll"] = last_stats["color_nll"]
+            stats["causal_nll_gain"] = causal_gain
         return total_loss, stats

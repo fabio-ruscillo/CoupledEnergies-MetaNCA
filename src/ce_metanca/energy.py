@@ -60,6 +60,7 @@ class HybridEnergyHeads(nn.Module):
         local_hidden: int = 64,
         copy_bias_init: float = 1.0,
         use_diagonal_edges: bool = False,
+        factorized: bool = False,
     ) -> None:
         super().__init__()
         self.color_channels = color_channels
@@ -68,8 +69,19 @@ class HybridEnergyHeads(nn.Module):
         self.edge_rank = edge_rank
         self.use_diagonal_edges = use_diagonal_edges
 
+        self.factorized = factorized
         self.unary_head = nn.Linear(active_channels, num_colors)
-        self.copy_gate = nn.Linear(active_channels, 1)
+        if factorized:
+            # Start with shared per-color scores. The residual can distinguish
+            # target colors present only in demonstrations.
+            nn.init.zeros_(self.unary_head.weight)
+            nn.init.zeros_(self.unary_head.bias)
+        gate_dim = (
+            active_channels + color_channels
+            if factorized and color_channels > 0
+            else active_channels
+        )
+        self.copy_gate = nn.Linear(gate_dim, 1)
         # Positive initial copy-well bias starts grids near identity before editing.
         nn.init.constant_(self.copy_gate.bias, copy_bias_init)
 
@@ -150,7 +162,7 @@ class HybridEnergyHeads(nn.Module):
         sites = height * width
         # Evaluate energy heads in at least FP32 so small margin differences survive.
         with torch.amp.autocast(device_type=features.device.type, enabled=False):
-            head_dtype = self.unary_head.weight.dtype
+            head_dtype = self.copy_gate.weight.dtype
             work_dtype = (
                 torch.float64 if head_dtype == torch.float64 else torch.float32
             )
@@ -158,15 +170,36 @@ class HybridEnergyHeads(nn.Module):
             x_oh_grid = F.one_hot(input_grids.long(), self.num_colors).to(work_dtype)
             x_oh = x_oh_grid.view(batch, sites, self.num_colors)
 
-            unary = self.unary_head(h_work) - self.copy_gate(h_work) * x_oh
             col_pair: Tensor | None = None
             col_grid: Tensor | None = None
+            c_work: Tensor | None = None
             if self.color_channels > 0 and color_features is not None:
                 c_work = color_features.to(work_dtype)
                 ctx = self.col_ctx(h_work).unsqueeze(-2).expand_as(c_work)
                 col_pair = torch.cat((c_work, ctx), dim=-1)
-                unary = unary + self.col_unary(col_pair).squeeze(-1)
                 col_grid = col_pair.view(batch, height, width, self.num_colors, -1)
+
+            if self.factorized:
+                if col_pair is None or c_work is None:
+                    raise ValueError("Factorized energies require color features.")
+                self_idx = (
+                    input_grids.long()
+                    .view(batch, sites, 1, 1)
+                    .expand(-1, -1, 1, self.color_channels)
+                )
+                c_self = c_work.gather(2, self_idx).squeeze(2)
+                copy_logit = self.copy_gate(torch.cat((h_work, c_self), dim=-1))
+                logits = self.col_unary(col_pair).squeeze(-1) + self.unary_head(h_work)
+                copied = x_oh.bool()
+                other = logits.masked_fill(copied, -torch.inf).log_softmax(-1)
+                unary = torch.where(
+                    copied, F.softplus(-copy_logit), F.softplus(copy_logit) - other
+                )
+            else:
+                copy_logit = self.copy_gate(h_work)
+                unary = self.unary_head(h_work) - copy_logit * x_oh
+                if col_pair is not None:
+                    unary = unary + self.col_unary(col_pair).squeeze(-1)
 
             h_grid = h_work.view(batch, height, width, -1)
 
@@ -235,6 +268,15 @@ class HybridEnergyHeads(nn.Module):
             )
             p = pq[..., 0, :]
             q = pq[..., 1, :]
+
+        if self.factorized:
+            # Attenuate pairwise couplings symmetrically so unary localization leads.
+            edge_right = 0.25 * edge_right
+            edge_down = 0.25 * edge_down
+            edge_dr = None if edge_dr is None else 0.25 * edge_dr
+            edge_dl = None if edge_dl is None else 0.25 * edge_dl
+            p = 0.5 * p
+            q = 0.5 * q
 
         return EnergyPotentials(
             unary=unary,
@@ -486,6 +528,7 @@ def funnel_pseudolikelihood_loss(
     hard_pixel_weight: float = 0.0,
     contrastive_weight: float = 0.0,
     energy_reg: float = 1e-4,
+    direct_supervision: bool = False,
     generator: torch.Generator | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Combine clean PL, bridge PL, Hopfield trajectory, and contrastive energy loss."""
@@ -581,11 +624,11 @@ def funnel_pseudolikelihood_loss(
         traj_loss = clean_loss.new_zeros(())
         traj_exact = clean_loss.new_zeros(())
 
-    reg = (
-        potentials.unary.square().mean()
-        + potentials.p.square().mean()
-        + potentials.q.square().mean()
-    )
+    # Normalized -log p unaries in v9 should not be pulled toward uniform entropy;
+    # regularize only pairwise and global interaction couplings in direct mode.
+    reg = potentials.p.square().mean() + potentials.q.square().mean()
+    if not direct_supervision:
+        reg = reg + potentials.unary.square().mean()
     if potentials.edge_right.numel() > 0:
         reg = reg + potentials.edge_right.square().mean()
     if potentials.edge_down.numel() > 0:
@@ -612,4 +655,17 @@ def funnel_pseudolikelihood_loss(
         "pl_exact": pl_exact.detach(),
         "traj_exact": traj_exact.detach(),
     }
+    if direct_supervision:
+        # Unary costs are normalized negative log probabilities in v9.
+        selected = potentials.unary.gather(-1, flat_target.unsqueeze(-1)).squeeze(-1)
+        copied = F.one_hot(flat_input, potentials.unary.shape[-1]).bool()
+        edit_cost = -torch.logsumexp(
+            (-potentials.unary).masked_fill(copied, -torch.inf), dim=-1
+        )
+        changed = flat_target != flat_input
+        binary = torch.where(changed, edit_cost, selected)
+        color = torch.where(changed, selected - edit_cost, 0.0)
+        stats["edit_bce"] = binary.mean().detach()
+        stats["color_nll"] = (color.sum() / changed.sum().clamp_min(1)).detach()
+        total = 0.5 * (total + selected.mean())
     return total, stats

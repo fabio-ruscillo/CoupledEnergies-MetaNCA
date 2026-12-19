@@ -7,10 +7,12 @@ from pathlib import Path
 import torch
 
 from .analysis import analyze_batch, export_batch_csv, load_history, prepare_plot_data
+from .arc import evaluate_arc
 from .config import ModelConfig, ProjectConfig, SolverConfig, TrainConfig, load_config
 from .data import load_rule_dataset
 from .energy import EnergyPotentials
 from .model import CEMetaNCA
+from .multiscale import tiny_fit_dataset, with_v9_panels
 from .plotting import render_training_figure
 from .solver import solve_query
 from .trainer import evaluate_split, train_model
@@ -22,9 +24,21 @@ def _resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def _load_dataset(path, config, *, tiny):
+    dataset = load_rule_dataset(path, num_colors=config.model.num_colors)
+    if config.model.v9:
+        dataset = with_v9_panels(dataset, Path(path))
+    if tiny:
+        if not config.model.v9:
+            raise ValueError("--tiny-fit requires a v9 configuration.")
+        req_pairs = 2 * (config.train.support_shots + config.train.queries_per_episode)
+        dataset = tiny_fit_dataset(dataset, min_pairs=req_pairs)
+    return dataset
+
+
 def _run_train(args: argparse.Namespace) -> None:
     config = load_config(args.config) if args.config else ProjectConfig()
-    dataset = load_rule_dataset(args.dataset, num_colors=config.model.num_colors)
+    dataset = _load_dataset(args.dataset, config, tiny=args.tiny_fit)
     ckpt = train_model(
         dataset,
         config,
@@ -38,19 +52,26 @@ def _run_train(args: argparse.Namespace) -> None:
         print(f"Training complete. Checkpoint saved at: {ckpt}")
 
 
-def _run_eval(args: argparse.Namespace) -> None:
-    payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+def _frozen_model(checkpoint, device):
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     raw_cfg = payload["config"]
     config = ProjectConfig(
         model=ModelConfig(**raw_cfg["model"]),
         solver=SolverConfig(**raw_cfg["solver"]),
         train=TrainConfig(**raw_cfg.get("train", {})),
     )
-    device = _resolve_device(args.device)
-    model = CEMetaNCA(config.model).to(device)
+    model = CEMetaNCA(config.model).to(device).eval()
     model.load_state_dict(payload["model_state"])
+    return model, config
 
-    dataset = load_rule_dataset(args.dataset, num_colors=config.model.num_colors)
+
+def _run_eval(args: argparse.Namespace) -> None:
+    device = _resolve_device(args.device)
+    model, config = _frozen_model(args.checkpoint, device)
+
+    dataset = _load_dataset(args.dataset, config, tiny=args.split == "tiny")
+    if args.split not in dataset.splits:
+        raise ValueError(f"Unknown evaluation split {args.split!r} for this dataset.")
     metrics = evaluate_split(
         model,
         dataset,
@@ -60,6 +81,7 @@ def _run_eval(args: argparse.Namespace) -> None:
         seed=args.seed,
         max_episodes=args.max_eval_episodes,
         episodes_per_rule=args.episodes_per_rule,
+        shot_curve=args.shot_curve,
         include_causal_controls=True,
     )
     if args.save_json:
@@ -68,6 +90,16 @@ def _run_eval(args: argparse.Namespace) -> None:
         target.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     if not args.quiet:
         print(json.dumps(metrics, indent=2))
+
+
+def _run_arc(args: argparse.Namespace) -> None:
+    device = _resolve_device(args.device)
+    model, config = _frozen_model(args.checkpoint, device)
+    report = evaluate_arc(model, config.solver, Path(args.tasks), device, args.seed)
+    target = Path(args.save_json)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Solved {report['solved']}/{report['tasks']} tasks.")
 
 
 def _run_analyze(args: argparse.Namespace) -> None:
@@ -134,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume", default=None, help="Optional path to last.pt to resume training."
     )
     p_train.add_argument("--quiet", action="store_true", help="Suppress stdout logs.")
+    p_train.add_argument(
+        "--tiny-fit",
+        action="store_true",
+        help="Use the fixed v9 train-only diagnostic rule panel.",
+    )
     p_train.set_defaults(func=_run_train)
 
     p_eval = sub.add_parser(
@@ -145,14 +182,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--dataset", required=True, help="Path to rule dataset directory."
     )
-    p_eval.add_argument("--split", default="validation", choices=("validation", "test"))
+    p_eval.add_argument(
+        "--split",
+        default="validation",
+        choices=("validation", "test", "in_family", "tiny"),
+    )
     p_eval.add_argument("--seed", type=int, default=1)
     p_eval.add_argument("--device", default="auto")
     p_eval.add_argument("--max-eval-episodes", type=int, default=None)
     p_eval.add_argument("--episodes-per-rule", type=int, default=None)
+    p_eval.add_argument(
+        "--shot-curve",
+        action="store_true",
+        help="Evaluate nested one- and three-shot supports alongside full v9 episodes.",
+    )
     p_eval.add_argument("--save-json", default=None)
     p_eval.add_argument("--quiet", action="store_true")
     p_eval.set_defaults(func=_run_eval)
+
+    arc = sub.add_parser(
+        "arc-eval", help="Score labeled ARC tasks with frozen weights."
+    )
+    arc.add_argument("--tasks", required=True, help="ARC task JSON directory.")
+    arc.add_argument("--checkpoint", required=True)
+    arc.add_argument("--save-json", required=True)
+    arc.add_argument("--device", default="auto")
+    arc.add_argument("--seed", type=int, default=1)
+    arc.set_defaults(func=_run_arc)
 
     p_analyze = sub.add_parser(
         "analyze", help="Summarize one or multiple simulation run directories."

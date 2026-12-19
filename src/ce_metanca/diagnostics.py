@@ -85,30 +85,33 @@ def peak_memory_mb(device: torch.device) -> float:
 
 
 class EpochAccumulator:
-    """Accumulate detached per-step tensors on device and sync once per epoch."""
+    """Accumulate episode-weighted step tensors on device and sync once per epoch."""
 
     def __init__(self) -> None:
         self._keys: tuple[str, ...] = ()
         self._sums: Tensor | None = None
+        self._weight_sum: float = 0.0
         self.steps: int = 0
         self.episodes: int = 0
 
     def update(self, stats: dict[str, Tensor], *, batch_episodes: int) -> None:
-        """Add detached scalar tensors in-place without host-device synchronization."""
-        values = torch.stack([stats[k].detach().float() for k in stats])
+        """Add episode-weighted scalar tensors without host-device synchronization."""
+        weight = float(max(1, batch_episodes))
+        values = torch.stack([stats[k].detach().float() for k in stats]) * weight
         if self._sums is None:
             self._keys = tuple(stats.keys())
-            self._sums = values.clone()
+            self._sums = values
         else:
             self._sums.add_(values)
+        self._weight_sum += weight
         self.steps += 1
         self.episodes += batch_episodes
 
     def mean_dict(self) -> dict[str, float]:
-        """Transfer averaged epoch scalars to host in one single vector copy."""
-        if self._sums is None or self.steps == 0:
+        """Transfer episode-averaged epoch scalars to host in one vector copy."""
+        if self._sums is None or self.steps == 0 or self._weight_sum <= 0.0:
             return {}
-        means = (self._sums / float(self.steps)).cpu().tolist()
+        means = (self._sums / self._weight_sum).cpu().tolist()
         return dict(zip(self._keys, means))
 
 
@@ -149,5 +152,12 @@ def format_epoch_line(record: dict[str, float | int], *, total_epochs: int) -> s
             f"\n  -> eval: val_loss={vloss:.4f} | exact: train={tr_ex:.1f}% "
             f"val={adapt:.1f}% (ema={ema:.1f}%, empty={empty:.1f}%, "
             f"wrong={wrong:.1f}%) | gibbs={moves:.1f}mv [{eval_sec:.2f}s]"
+        )
+    if "adapted_copy_gain_area" in record:
+        line += (
+            f"\n  -> direct={100 * record['direct_exact_grid']:.2f}%"
+            f" | gain vs copy={100 * record['adapted_copy_gain_area']:+.2f} pp"
+            f" | gain vs wrong={100 * record['area_gain_vs_wrong_rule']:+.2f} pp"
+            f" | E pred<true={100 * record['prediction_below_target_energy']:.1f}%"
         )
     return line
